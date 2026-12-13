@@ -51,6 +51,7 @@ This file tracks remaining NanoChat-inspired optimizations for
 - [x] Add evaluation-only and greedy generation entry points
 - [x] Add a smoke-test mode with no network/dataset dependency
 - [x] Add Google Drive TinyStories text-cache support with download progress
+- [x] Add a 20-30M-parameter default model using tied output weights and shared value embeddings
 
 ## Implementation Order
 

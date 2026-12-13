@@ -2,8 +2,8 @@
 Optimized Hybrid Block Diffusion language model.
 
 Keeps the autoregressive + diffusion objective while borrowing NanoChat ideas:
-RMSNorm, rotary embeddings, untied output projection, ReLU-squared MLP,
-PyTorch SDPA, BF16 compute, BOS-aligned NanoChat data loading, and compile.
+RMSNorm, rotary embeddings, tied output projection, shared value embeddings,
+ReLU-squared MLP, PyTorch SDPA, BF16 compute, and BOS-aligned data loading.
 """
 
 import argparse
@@ -24,11 +24,11 @@ import torch.nn.functional as F
 
 @dataclass
 class Config:
-    d_model: int = 384
-    n_heads: int = 6
-    n_kv_heads: int = 6
-    n_layers: int = 6
-    d_ff: int = 1536
+    d_model: int = 256
+    n_heads: int = 4
+    n_kv_heads: int = 2
+    n_layers: int = 4
+    d_ff: int = 512
     seq_len: int = 256
     vocab_size: int = 16384
     dropout: float = 0.0
@@ -52,7 +52,7 @@ class Config:
     compile_model: bool = False
     device: str = ""
     nanochat_dir: str = ""
-    save_dir: str = "./hbd_optimized_checkpoints"
+    save_dir: str = "./hbd_25m_checkpoints"
     window_pattern: str = "SSSL"
     smoke_test: bool = False
     eval_tokens: int = 10000
@@ -184,7 +184,7 @@ def try_flash_attention(q, k, v, window_size, attn_mask):
 
 
 class OptimizedAttention(nn.Module):
-    def __init__(self, d_model, n_heads, n_kv_heads, padded_vocab_size):
+    def __init__(self, d_model, n_heads, n_kv_heads):
         super().__init__()
         assert d_model % n_heads == 0
         self.n_heads = n_heads
@@ -194,21 +194,21 @@ class OptimizedAttention(nn.Module):
         self.wk = NanoLinear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.wv = NanoLinear(d_model, n_kv_heads * self.head_dim, bias=False)
         self.wo = NanoLinear(n_heads * self.head_dim, d_model, bias=False)
-        self.value_embed = nn.Embedding(padded_vocab_size, n_kv_heads * self.head_dim)
         self.ve_gate_channels = 12
         self.ve_gate = NanoLinear(self.ve_gate_channels, n_kv_heads, bias=False)
 
         if n_kv_heads != n_heads:
             assert n_heads % n_kv_heads == 0
 
-    def forward(self, x, attn_mask, past_kv=None, window_size=-1, token_ids=None):
+    def forward(self, x, attn_mask, past_kv=None, window_size=-1,
+                value_embeddings=None):
         b, t, _ = x.shape
         q = self.wq(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.wv(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        if token_ids is not None:
-            ve = self.value_embed(token_ids).view(
+        if value_embeddings is not None:
+            ve = value_embeddings.view(
                 b, t, self.n_kv_heads, self.head_dim
             ).transpose(1, 2)
             gate = 3 * torch.sigmoid(
@@ -270,21 +270,20 @@ class OptimizedAttention(nn.Module):
 
 
 class OptimizedBlock(nn.Module):
-    def __init__(self, d_model, n_heads, n_kv_heads, d_ff, window_size,
-                 padded_vocab_size):
+    def __init__(self, d_model, n_heads, n_kv_heads, d_ff, window_size):
         super().__init__()
         self.attn = OptimizedAttention(
-            d_model, n_heads, n_kv_heads, padded_vocab_size
+            d_model, n_heads, n_kv_heads
         )
         self.fc1 = NanoLinear(d_model, d_ff, bias=False)
         self.fc2 = NanoLinear(d_ff, d_model, bias=False)
         self.window_size = window_size
 
-    def forward(self, x, attn_mask, past_kv=None, token_ids=None):
+    def forward(self, x, attn_mask, past_kv=None, value_embeddings=None):
         a, new_kv = self.attn(
             rms_norm(x), attn_mask, past_kv,
             window_size=self.window_size,
-            token_ids=token_ids,
+            value_embeddings=value_embeddings,
         )
         x = x + a
         ff = self.fc1(rms_norm(x))
@@ -305,6 +304,8 @@ class OptimizedHybridCopulaLM(nn.Module):
         self.n_layers = cfg.n_layers
         self.mask_id = mask_id
         self.embed = nn.Embedding(padded_voc, cfg.d_model)
+        value_embed_dim = cfg.n_kv_heads * (cfg.d_model // cfg.n_heads)
+        self.value_embed = nn.Embedding(padded_voc, value_embed_dim)
         self.smear_gate = NanoLinear(24, 1, bias=False)
         self.smear_lambda = nn.Parameter(torch.zeros(1))
         self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
@@ -318,11 +319,11 @@ class OptimizedHybridCopulaLM(nn.Module):
                 cfg.d_ff,
                 -1 if i == cfg.n_layers - 1 or window_chars[i % len(window_chars)] == "L"
                 else short_window,
-                padded_voc,
             )
             for i in range(cfg.n_layers)
         ])
         self.lm_head = NanoLinear(cfg.d_model, padded_voc, bias=False)
+        self.lm_head.weight = self.embed.weight
         self._vocab_size = vocab_size
         self.init_weights()
 
@@ -338,6 +339,7 @@ class OptimizedHybridCopulaLM(nn.Module):
 
     def forward(self, x, attn_mask, past_kvs=None):
         h = rms_norm(self.embed(x))
+        value_embeddings = self.value_embed(x)
         if h.size(1) > 1:
             gate = self.smear_lambda.to(h.dtype) * torch.sigmoid(
                 self.smear_gate(h[:, 1:, :24])
@@ -355,7 +357,9 @@ class OptimizedHybridCopulaLM(nn.Module):
                 h * self.resid_lambdas[i].to(h.dtype)
                 + initial_h * self.x0_lambdas[i].to(h.dtype)
             )
-            h, kv = block(h, attn_mask, past_kv, token_ids=x)
+            h, kv = block(
+                h, attn_mask, past_kv, value_embeddings=value_embeddings
+            )
             if i == self.n_layers // 2 - 1:
                 backout_source = h
             new_kvs.append(kv)
@@ -661,7 +665,7 @@ class TokenizedLoader:
         except ImportError:
             raise RuntimeError("Install `datasets` or configure NanoChat parquet data")
 
-        cache_dir = self.dataset_cache_dir or "./hbd_optimized_checkpoints"
+        cache_dir = self.dataset_cache_dir or "./hbd_25m_checkpoints"
         os.makedirs(cache_dir, exist_ok=True)
         label = str(self.max_samples) if self.max_samples else "full"
         cache_path = os.path.join(cache_dir, f"tinystories_{label}_v2.json")
@@ -912,10 +916,7 @@ def setup_mixed_optimizer(model, cfg, nanochat_repo=None):
             from nanochat.optim import MuonAdamW
 
             embedding_params = [model.embed.weight]
-            value_embedding_params = [
-                block.attn.value_embed.weight for block in model.blocks
-            ]
-            lm_head_params = [model.lm_head.weight]
+            value_embedding_params = [model.value_embed.weight]
             scalar_params = (
                 [model.resid_lambdas, model.x0_lambdas,
                  model.smear_lambda, model.backout_lambda]
@@ -936,8 +937,6 @@ def setup_mixed_optimizer(model, cfg, nanochat_repo=None):
                 dict(kind="adamw", params=embedding_params, lr=cfg.lr * 0.3,
                      betas=(0.8, 0.95), eps=1e-10, weight_decay=0.001),
                 dict(kind="adamw", params=value_embedding_params, lr=cfg.lr * 0.15,
-                     betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01),
-                dict(kind="adamw", params=lm_head_params, lr=cfg.lr * 0.1,
                      betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01),
                 dict(kind="adamw", params=scalar_params, lr=cfg.lr * 0.5,
                      betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
@@ -1032,7 +1031,10 @@ def main():
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--device", default="")
     parser.add_argument("--nanochat-dir", default=r"C:\Users\KIIT\Downloads\sg_indian models\model-research\nanochat")
-    parser.add_argument("--save-dir", default="./hbd_optimized_checkpoints")
+    parser.add_argument("--save-dir", default="./hbd_25m_checkpoints")
+    parser.add_argument("--d-model", type=int, default=256)
+    parser.add_argument("--n-layers", type=int, default=4)
+    parser.add_argument("--d-ff", type=int, default=512)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--num-steps", type=int, default=1000)
@@ -1054,6 +1056,9 @@ def main():
     cfg = Config(
         epochs=args.epochs,
         max_samples=args.max_samples,
+        d_model=args.d_model,
+        n_layers=args.n_layers,
+        d_ff=args.d_ff,
         seq_len=args.seq_len,
         batch_size=args.batch_size,
         device=args.device,
@@ -1158,6 +1163,10 @@ def main():
         )
 
     print(f"[MODEL] parameters={sum(p.numel() for p in model.parameters()):,}")
+    print(
+        f"[MODEL] d_model={cfg.d_model} layers={cfg.n_layers} "
+        f"d_ff={cfg.d_ff} heads={cfg.n_heads} kv_heads={cfg.n_kv_heads}"
+    )
     print(f"[DATA] device={device}, vocab={vocab_size}, seq_len={cfg.seq_len}")
 
     os.makedirs(cfg.save_dir, exist_ok=True)
