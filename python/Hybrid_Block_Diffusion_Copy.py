@@ -1243,6 +1243,7 @@ def main():
     model.train()
     batch_iterator = None if cfg.smoke_test else iter(loader)
     opt_step = global_step // cfg.grad_accum_steps
+    last_log_global_step = global_step
     if cfg.smoke_test:
         cfg.num_steps = min(cfg.num_steps, 5)
     while opt_step < cfg.num_steps:
@@ -1320,8 +1321,9 @@ def main():
         opt_step = global_step // cfg.grad_accum_steps
         if opt_step % cfg.log_every == 0:
             elapsed = time.time() - start_time
+            processed_micro_steps = global_step - last_log_global_step
             throughput = (
-                cfg.batch_size * cfg.seq_len * cfg.grad_accum_steps / max(elapsed, 1e-6)
+                cfg.batch_size * cfg.seq_len * processed_micro_steps / max(elapsed, 1e-6)
             )
             if ddp_rank == 0:
                 param_count = sum(p.numel() for p in model.parameters())
@@ -1336,6 +1338,7 @@ def main():
                     + (f" mfu={mfu:.2f}% " if peak != float("inf") else "")
                 )
             start_time = time.time()
+            last_log_global_step = global_step
 
         if (
             ddp_rank == 0
