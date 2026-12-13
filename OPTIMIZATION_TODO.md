@@ -28,20 +28,15 @@ This file tracks remaining NanoChat-inspired optimizations for
 
 ## Remaining
 
-- [ ] Add Flash Attention 3 with an SDPA fallback
 - [x] Add Flash Attention 3 with an SDPA fallback
 - [x] Add sliding-window attention patterns with full-context final layers
 - [x] Replace fixed sequence materialization with BOS-aligned best-fit batching
 - [x] Add streaming packed document batches without the 300-sequence limit
 - [x] Add FP8 training for supported GPUs
 - [x] Add meta-device model initialization
-- [ ] Add residual stream scalar parameters
-- [ ] Add value embeddings / ResFormer-style value mixing
-- [ ] Add embedding smear and backout residual mechanisms
 - [ ] Integrate MuonAdamW distributed communication and optimizer-state sharding
-- [ ] Add validation BPB evaluation
 - [x] Add validation BPB evaluation
-- [ ] Add NanoChat-style CORE evaluation
+- [x] Add NanoChat-style CORE evaluation adapter
 - [x] Add MFU and peak-FLOPS reporting
 - [x] Add atomic checkpoint writes
 - [x] Save and restore dataloader position

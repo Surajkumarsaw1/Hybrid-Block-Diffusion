@@ -57,6 +57,8 @@ class Config:
     eval_tokens: int = 10000
     fp8: bool = False
     total_batch_size: int = -1
+    core_every: int = -1
+    core_max_per_task: int = -1
 
 
 def rms_norm(x):
@@ -361,6 +363,32 @@ class OptimizedHybridCopulaLM(nn.Module):
         return logits[:, :, :self._vocab_size], new_kvs
 
 
+class NanoChatEvaluationAdapter(nn.Module):
+    """Compatibility wrapper for NanoChat's forward-based CORE evaluator."""
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction="mean"):
+        if hasattr(self.model, "module"):
+            raw_model = self.model.module
+        else:
+            raw_model = getattr(self.model, "_orig_mod", self.model)
+        logits, _ = raw_model(
+            idx,
+            make_causal_mask(idx.size(1), idx.device),
+        )
+        if targets is not None:
+            loss = F.cross_entropy(
+                logits.view(-1, logits.size(-1)),
+                targets.view(-1),
+                reduction=loss_reduction,
+            )
+            return loss
+        return logits
+
+
 def make_causal_mask(seq_len, device):
     return torch.triu(torch.full((seq_len, seq_len), float("-inf"), device=device), diagonal=1)
 
@@ -393,6 +421,26 @@ def ar_loss(logits, targets):
         logits[:, :-1].argmax(-1) == targets[:, 1:]
     ).float().mean()
     return loss, {"ar_acc": accuracy.item()}
+
+
+def run_nanochat_core(model, tokenizer, device, nanochat_repo, max_per_task=-1):
+    """Run NanoChat CORE evaluation when the NanoChat repository is available."""
+    if not nanochat_repo:
+        print("[CORE] NanoChat repository unavailable; skipping CORE")
+        return None
+    if nanochat_repo not in sys.path:
+        sys.path.insert(0, nanochat_repo)
+    try:
+        from scripts.base_eval import evaluate_core
+        adapter = NanoChatEvaluationAdapter(model)
+        result = evaluate_core(adapter, tokenizer, device, max_per_task=max_per_task)
+        print(
+            f"[CORE] metric={result['core_metric']:.4f}"
+        )
+        return result
+    except Exception as exc:
+        print(f"[CORE] Evaluation unavailable: {exc}")
+        return None
 
 
 @torch.no_grad()
@@ -870,6 +918,8 @@ def main():
     parser.add_argument("--generate-tokens", type=int, default=0)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--save-every", type=int, default=500)
+    parser.add_argument("--core-every", type=int, default=-1)
+    parser.add_argument("--core-max-per-task", type=int, default=-1)
     args = parser.parse_args()
 
     cfg = Config(
@@ -889,6 +939,8 @@ def main():
         total_batch_size=args.total_batch_size,
         log_every=args.log_every,
         save_every=args.save_every,
+        core_every=args.core_every,
+        core_max_per_task=args.core_max_per_task,
     )
     cfg, device = auto_hardware(cfg)
 
@@ -1024,6 +1076,13 @@ def main():
         )
         if ddp_rank == 0:
             print(f"[EVAL] BPB={bpb:.4f}")
+            run_nanochat_core(
+                model,
+                tokenizer,
+                device,
+                nanochat_repo,
+                cfg.core_max_per_task,
+            )
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
         return
@@ -1081,6 +1140,27 @@ def main():
             continue
 
         scaler.unscale_(optimizer)
+        grads_finite = True
+        for parameter in model.parameters():
+            if parameter.grad is not None and not torch.isfinite(parameter.grad).all():
+                grads_finite = False
+                break
+        if world_size > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+            finite_tensor = torch.tensor(
+                1 if grads_finite else 0,
+                dtype=torch.int32,
+                device=device,
+            )
+            torch.distributed.all_reduce(
+                finite_tensor,
+                op=torch.distributed.ReduceOp.MIN,
+            )
+            grads_finite = bool(finite_tensor.item())
+        if not grads_finite:
+            if ddp_rank == 0:
+                print("[OPT] Skipping optimizer step because gradients are non-finite")
+            optimizer.zero_grad(set_to_none=True)
+            continue
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         lr = lr_schedule(
             global_step // cfg.grad_accum_steps,
@@ -1115,6 +1195,22 @@ def main():
                     + (f" mfu={mfu:.2f}% " if peak != float("inf") else "")
                 )
             start_time = time.time()
+
+        if (
+            ddp_rank == 0
+            and cfg.core_every > 0
+            and opt_step > 0
+            and opt_step % cfg.core_every == 0
+        ):
+            model.eval()
+            run_nanochat_core(
+                model,
+                tokenizer,
+                device,
+                nanochat_repo,
+                cfg.core_max_per_task,
+            )
+            model.train()
 
         if ddp_rank == 0 and opt_step and opt_step % cfg.save_every == 0:
             path = os.path.join(cfg.save_dir, f"hbd_step_{opt_step}.pt")
