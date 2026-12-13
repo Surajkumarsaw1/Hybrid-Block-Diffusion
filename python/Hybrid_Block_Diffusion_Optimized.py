@@ -403,14 +403,17 @@ def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
     for batch_or_state in batch_source:
         batch = batch_or_state[0] if isinstance(batch_or_state, tuple) else batch_or_state
         batch = batch.to(device)
-        logits, _ = model(batch, causal_mask)
+        inputs = batch[:, :-1]
+        targets = batch[:, 1:]
+        eval_mask = make_causal_mask(inputs.size(1), device)
+        logits, _ = model(inputs, eval_mask)
         loss = F.cross_entropy(
             logits[:, :-1].reshape(-1, logits.size(-1)).float(),
-            batch[:, 1:].reshape(-1),
+            targets[:, 1:].reshape(-1),
             reduction="sum",
         )
         total_nats += loss.item()
-        total_tokens += batch[:, 1:].numel()
+        total_tokens += targets[:, 1:].numel()
         if total_tokens >= eval_tokens:
             break
     model.train()
