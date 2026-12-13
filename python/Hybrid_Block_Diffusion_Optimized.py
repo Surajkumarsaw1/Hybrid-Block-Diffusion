@@ -610,6 +610,10 @@ class TokenizedLoader:
                         pos = 0
                         row = row_buffer[full_rows]
                         while pos < capacity:
+                            if not doc_buffer:
+                                row[pos:] = bos
+                                pos = capacity
+                                break
                             remaining = capacity - pos
                             fit = [i for i, doc in enumerate(doc_buffer)
                                    if len(doc) <= remaining]
@@ -621,7 +625,7 @@ class TokenizedLoader:
                                 shortest = min(range(len(doc_buffer)),
                                                key=lambda i: len(doc_buffer[i]))
                                 doc = doc_buffer.pop(shortest)
-                                take = remaining
+                                take = min(remaining, len(doc))
                                 doc = doc[:take]
                             row[pos:pos + take] = torch.tensor(doc, dtype=torch.long)
                             pos += take
@@ -680,6 +684,10 @@ class TokenizedLoader:
                 pos = 0
                 row = row_buffer[full_rows]
                 while pos < capacity:
+                    if not doc_buffer:
+                        row[pos:] = bos
+                        pos = capacity
+                        break
                     remaining = capacity - pos
                     fit = [j for j, doc in enumerate(doc_buffer) if len(doc) <= remaining]
                     if fit:
@@ -688,8 +696,9 @@ class TokenizedLoader:
                         take = len(doc)
                     else:
                         shortest = min(range(len(doc_buffer)), key=lambda j: len(doc_buffer[j]))
-                        doc = doc_buffer.pop(shortest)[:remaining]
-                        take = len(doc)
+                        doc = doc_buffer.pop(shortest)
+                        take = min(remaining, len(doc))
+                        doc = doc[:take]
                     row[pos:pos + take] = torch.tensor(doc, dtype=torch.long)
                     pos += take
                 full_rows += 1
