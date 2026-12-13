@@ -1,0 +1,1169 @@
+"""
+Optimized Hybrid Block Diffusion language model.
+
+Keeps the autoregressive + diffusion objective while borrowing NanoChat ideas:
+RMSNorm, rotary embeddings, untied output projection, ReLU-squared MLP,
+PyTorch SDPA, BF16 compute, BOS-aligned NanoChat data loading, and compile.
+"""
+
+import argparse
+import math
+import os
+import sys
+import time
+import random
+import shutil
+import numpy as np
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+@dataclass
+class Config:
+    d_model: int = 384
+    n_heads: int = 6
+    n_kv_heads: int = 6
+    n_layers: int = 6
+    d_ff: int = 1536
+    seq_len: int = 256
+    vocab_size: int = 16384
+    dropout: float = 0.0
+    block_size: int = 4
+    diff_steps: int = 30
+    temperature: float = 0.7
+    top_p: float = 0.9
+    batch_size: int = 2
+    grad_accum_steps: int = 8
+    epochs: int = 1
+    num_steps: int = 1000
+    lr: float = 5e-4
+    weight_decay: float = 0.01
+    warmup_steps: int = 100
+    warmdown_ratio: float = 0.65
+    final_lr_frac: float = 0.05
+    resume: bool = False
+    log_every: int = 100
+    save_every: int = 500
+    max_samples: int = 10000
+    compile_model: bool = False
+    device: str = ""
+    nanochat_dir: str = ""
+    save_dir: str = "./hbd_optimized_checkpoints"
+    window_pattern: str = "SSSL"
+    smoke_test: bool = False
+    eval_tokens: int = 10000
+    fp8: bool = False
+    total_batch_size: int = -1
+
+
+def rms_norm(x):
+    return F.rms_norm(x, (x.size(-1),))
+
+
+class NanoLinear(nn.Linear):
+    """Keep FP32 master weights and cast only for each matmul."""
+
+    def forward(self, x):
+        weight = self.weight
+        if weight.dtype != x.dtype:
+            weight = weight.to(dtype=x.dtype)
+        return F.linear(x, weight, self.bias)
+
+
+def auto_hardware(cfg):
+    if cfg.device:
+        device = cfg.device
+    elif torch.cuda.is_available():
+        device = "cuda"
+    else:
+        device = "cpu"
+
+    if device == "cuda":
+        cfg.seq_len = max(cfg.seq_len, 256)
+        cfg.batch_size = max(cfg.batch_size, 2)
+        cfg.compile_model = cfg.compile_model or torch.cuda.get_device_capability()[0] >= 8
+    else:
+        cfg.batch_size = 1
+        cfg.seq_len = min(cfg.seq_len, 128)
+        cfg.grad_accum_steps = max(cfg.grad_accum_steps, 4)
+    cfg.d_model = ((cfg.d_model + 127) // 128) * 128
+    cfg.d_ff = ((cfg.d_ff + 127) // 128) * 128
+    cfg.n_heads = max(1, cfg.d_model // 64)
+    while cfg.d_model % cfg.n_heads != 0:
+        cfg.n_heads -= 1
+    cfg.n_kv_heads = cfg.n_heads
+    if cfg.n_heads >= 4:
+        cfg.n_kv_heads = cfg.n_heads // 2
+    if cfg.total_batch_size > 0:
+        micro_tokens = cfg.batch_size * cfg.seq_len
+        cfg.grad_accum_steps = max(
+            1,
+            math.ceil(cfg.total_batch_size / max(1, micro_tokens)),
+        )
+    return cfg, torch.device(device)
+
+
+def rotary_embeddings(seq_len, head_dim, device, base=10000.0):
+    positions = torch.arange(seq_len, device=device, dtype=torch.float32)
+    inv_freq = 1.0 / (
+        base ** (torch.arange(0, head_dim, 2, device=device, dtype=torch.float32) / head_dim)
+    )
+    freqs = torch.outer(positions, inv_freq)
+    cos = torch.cos(freqs)
+    sin = torch.sin(freqs)
+    cos = torch.repeat_interleave(cos, 2, dim=-1).to(dtype=torch.float16)
+    sin = torch.repeat_interleave(sin, 2, dim=-1).to(dtype=torch.float16)
+    return cos, sin
+
+
+def apply_rotary(x, cos, sin):
+    cos = cos[:x.size(1)].view(1, x.size(1), 1, -1)
+    sin = sin[:x.size(1)].view(1, x.size(1), 1, -1)
+    x1 = x[..., ::2]
+    x2 = x[..., 1::2]
+    y1 = x1 * cos[..., ::2] - x2 * sin[..., 1::2]
+    y2 = x1 * sin[..., ::2] + x2 * cos[..., 1::2]
+    return torch.stack((y1, y2), dim=-1).flatten(-2)
+
+
+def apply_sliding_window_mask(attn_mask, query_len, key_len, past_len, window_size, device):
+    if window_size < 0:
+        return attn_mask
+
+    if past_len:
+        row = past_len + torch.arange(query_len, device=device)[:, None]
+    else:
+        row = torch.arange(query_len, device=device)[:, None]
+    col = torch.arange(key_len, device=device)[None, :]
+    window_mask = (row - col) <= window_size
+    window_mask = window_mask & ((row - col) >= 0)
+    window_mask = window_mask.unsqueeze(0).unsqueeze(0)
+    if attn_mask is None:
+        return window_mask
+    if attn_mask.dim() == 2:
+        base = attn_mask.unsqueeze(0).unsqueeze(0)
+    elif attn_mask.dim() == 3:
+        base = attn_mask.unsqueeze(1)
+    else:
+        base = attn_mask
+    combined = torch.where(window_mask, base, torch.full_like(base, float("-inf")))
+    return combined
+
+
+def try_flash_attention(q, k, v, window_size, attn_mask):
+    """Use NanoChat's FA3 interface when available; callers otherwise use SDPA."""
+    if attn_mask is not None and attn_mask.dim() != 2:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    try:
+        from nanochat.flash_attention import USE_FA3, flash_attn
+        if not USE_FA3:
+            return None
+        q_native = q.transpose(1, 2)
+        k_native = k.transpose(1, 2)
+        v_native = v.transpose(1, 2)
+        left = -1 if window_size < 0 else window_size
+        y = flash_attn.flash_attn_func(
+            q_native,
+            k_native,
+            v_native,
+            causal=True,
+            window_size=(left, 0),
+        )
+        return y.transpose(1, 2).contiguous()
+    except Exception:
+        return None
+
+
+class OptimizedAttention(nn.Module):
+    def __init__(self, d_model, n_heads, n_kv_heads, padded_vocab_size):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = d_model // n_heads
+        self.wq = NanoLinear(d_model, n_heads * self.head_dim, bias=False)
+        self.wk = NanoLinear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.wv = NanoLinear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.wo = NanoLinear(n_heads * self.head_dim, d_model, bias=False)
+        self.value_embed = nn.Embedding(padded_vocab_size, n_kv_heads * self.head_dim)
+        self.ve_gate_channels = 12
+        self.ve_gate = NanoLinear(self.ve_gate_channels, n_kv_heads, bias=False)
+
+        if n_kv_heads != n_heads:
+            assert n_heads % n_kv_heads == 0
+
+    def forward(self, x, attn_mask, past_kv=None, window_size=-1, token_ids=None):
+        b, t, _ = x.shape
+        q = self.wq(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.wk(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.wv(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        if token_ids is not None:
+            ve = self.value_embed(token_ids).view(
+                b, t, self.n_kv_heads, self.head_dim
+            ).transpose(1, 2)
+            gate = 3 * torch.sigmoid(
+                self.ve_gate(x[..., :self.ve_gate_channels])
+            ).transpose(1, 2).unsqueeze(-1)
+            v = v + gate * ve
+
+        if past_kv is not None:
+            k = torch.cat((past_kv[0], k), dim=2)
+            v = torch.cat((past_kv[1], v), dim=2)
+
+        if past_kv is not None:
+            past_len = past_kv[0].size(2)
+        else:
+            past_len = 0
+        cos, sin = rotary_embeddings(past_len + t, self.head_dim, x.device)
+        cos = cos[past_len:past_len + t]
+        sin = sin[past_len:past_len + t]
+        q = apply_rotary(q, cos, sin)
+        k_rope = k
+        if past_kv is not None:
+            old_len = past_kv[0].size(2)
+            cos_old, sin_old = rotary_embeddings(old_len, self.head_dim, x.device)
+            k_rope = k.clone()
+            k_rope[:, :, :old_len] = apply_rotary(k_rope[:, :, :old_len], cos_old, sin_old)
+            cos_new, sin_new = cos, sin
+            k_rope[:, :, old_len:] = apply_rotary(k_rope[:, :, old_len:], cos_new, sin_new)
+        else:
+            k_rope = apply_rotary(k, cos, sin)
+
+        q = rms_norm(q)
+        k_rope = rms_norm(k_rope)
+
+        if past_kv is None:
+            flash_out = try_flash_attention(q, k_rope, v, window_size, attn_mask)
+            if flash_out is not None:
+                flash_out = flash_out.view(b, t, -1)
+                return self.wo(flash_out), (k, v)
+
+        if self.n_kv_heads != self.n_heads:
+            repeat = self.n_heads // self.n_kv_heads
+            k_rope = k_rope.repeat_interleave(repeat, dim=1)
+            v = v.repeat_interleave(repeat, dim=1)
+
+        if attn_mask is not None and attn_mask.dim() == 2 and window_size >= 0:
+            attn_mask = apply_sliding_window_mask(
+                attn_mask, t, k_rope.size(2), past_len, window_size, x.device
+            )
+        elif attn_mask is not None and attn_mask.dim() == 2:
+            attn_mask = attn_mask.unsqueeze(0).unsqueeze(0)
+        elif attn_mask is not None and attn_mask.dim() == 3:
+            attn_mask = attn_mask.unsqueeze(1)
+
+        q = q * 1.2
+        k_rope = k_rope * 1.2
+        out = F.scaled_dot_product_attention(q, k_rope, v, attn_mask=attn_mask)
+        out = out.transpose(1, 2).contiguous().view(b, t, -1)
+        return self.wo(out), (k, v)
+
+
+class OptimizedBlock(nn.Module):
+    def __init__(self, d_model, n_heads, n_kv_heads, d_ff, window_size,
+                 padded_vocab_size):
+        super().__init__()
+        self.attn = OptimizedAttention(
+            d_model, n_heads, n_kv_heads, padded_vocab_size
+        )
+        self.fc1 = NanoLinear(d_model, d_ff, bias=False)
+        self.fc2 = NanoLinear(d_ff, d_model, bias=False)
+        self.window_size = window_size
+
+    def forward(self, x, attn_mask, past_kv=None, token_ids=None):
+        a, new_kv = self.attn(
+            rms_norm(x), attn_mask, past_kv,
+            window_size=self.window_size,
+            token_ids=token_ids,
+        )
+        x = x + a
+        ff = self.fc1(rms_norm(x))
+        ff = F.relu(ff).square()
+        x = x + self.fc2(ff)
+        return x, new_kv
+
+
+class OptimizedHybridCopulaLM(nn.Module):
+    def __init__(self, cfg, vocab_size, mask_id):
+        super().__init__()
+        padded_voc = ((vocab_size + 65) // 64) * 64
+        if padded_voc <= mask_id:
+            padded_voc = mask_id + 64
+            padded_voc = (padded_voc // 64) * 64
+        short_window = max(32, cfg.seq_len // 4)
+        window_chars = cfg.window_pattern
+        self.n_layers = cfg.n_layers
+        self.mask_id = mask_id
+        self.embed = nn.Embedding(padded_voc, cfg.d_model)
+        self.smear_gate = NanoLinear(24, 1, bias=False)
+        self.smear_lambda = nn.Parameter(torch.zeros(1))
+        self.backout_lambda = nn.Parameter(0.2 * torch.ones(1))
+        self.resid_lambdas = nn.Parameter(torch.ones(cfg.n_layers))
+        self.x0_lambdas = nn.Parameter(torch.zeros(cfg.n_layers))
+        self.blocks = nn.ModuleList([
+            OptimizedBlock(
+                cfg.d_model,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.d_ff,
+                -1 if i == cfg.n_layers - 1 or window_chars[i % len(window_chars)] == "L"
+                else short_window,
+                padded_voc,
+            )
+            for i in range(cfg.n_layers)
+        ])
+        self.lm_head = NanoLinear(cfg.d_model, padded_voc, bias=False)
+        self._vocab_size = vocab_size
+        self.init_weights()
+
+    @torch.no_grad()
+    def init_weights(self):
+        self.apply(self._init)
+
+    def _init(self, module):
+        if isinstance(module, nn.Linear):
+            nn.init.trunc_normal_(module.weight, std=0.02)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, std=0.02)
+
+    def forward(self, x, attn_mask, past_kvs=None):
+        h = rms_norm(self.embed(x))
+        if h.size(1) > 1:
+            gate = self.smear_lambda.to(h.dtype) * torch.sigmoid(
+                self.smear_gate(h[:, 1:, :24])
+            )
+            h = torch.cat([
+                h[:, :1],
+                h[:, 1:] + gate * h[:, :-1],
+            ], dim=1)
+        initial_h = h
+        new_kvs = []
+        backout_source = None
+        for i, block in enumerate(self.blocks):
+            past_kv = past_kvs[i] if past_kvs is not None else None
+            h = (
+                h * self.resid_lambdas[i].to(h.dtype)
+                + initial_h * self.x0_lambdas[i].to(h.dtype)
+            )
+            h, kv = block(h, attn_mask, past_kv, token_ids=x)
+            if i == self.n_layers // 2 - 1:
+                backout_source = h
+            new_kvs.append(kv)
+        if backout_source is not None:
+            h = h - self.backout_lambda.to(h.dtype) * backout_source
+        logits = self.lm_head(rms_norm(h))
+        return logits[:, :, :self._vocab_size], new_kvs
+
+
+def make_causal_mask(seq_len, device):
+    return torch.triu(torch.full((seq_len, seq_len), float("-inf"), device=device), diagonal=1)
+
+
+def make_tidar_mask(seq_len, prefix_len, device):
+    mask = torch.full((seq_len, seq_len), float("-inf"), device=device)
+    p = prefix_len
+    mask[:p, :p] = torch.tril(torch.zeros(p, p, device=device))
+    mask[p:, :p] = 0
+    mask[p:, p:] = torch.tril(torch.zeros(seq_len - p, seq_len - p, device=device))
+    return mask
+
+
+def alpha_cosine(t):
+    return torch.cos((math.pi / 2) * t) ** 2
+
+
+def corrupt(x0, t, mask_id, alpha_fn):
+    alpha = alpha_fn(t)[:, None]
+    keep = torch.bernoulli(alpha.expand_as(x0.float())).bool()
+    return torch.where(keep, x0, torch.full_like(x0, mask_id))
+
+
+def ar_loss(logits, targets):
+    loss = F.cross_entropy(
+        logits[:, :-1].reshape(-1, logits.size(-1)),
+        targets[:, 1:].reshape(-1),
+    )
+    accuracy = (
+        logits[:, :-1].argmax(-1) == targets[:, 1:]
+    ).float().mean()
+    return loss, {"ar_acc": accuracy.item()}
+
+
+@torch.no_grad()
+def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
+    model.eval()
+    total_nats = 0.0
+    total_tokens = 0
+    for batch_or_state in batch_source:
+        batch = batch_or_state[0] if isinstance(batch_or_state, tuple) else batch_or_state
+        batch = batch.to(device)
+        logits, _ = model(batch, causal_mask)
+        loss = F.cross_entropy(
+            logits[:, :-1].reshape(-1, logits.size(-1)).float(),
+            batch[:, 1:].reshape(-1),
+            reduction="sum",
+        )
+        total_nats += loss.item()
+        total_tokens += batch[:, 1:].numel()
+        if total_tokens >= eval_tokens:
+            break
+    model.train()
+    if total_tokens == 0:
+        return float("inf")
+    return (total_nats / total_tokens) / math.log(2)
+
+
+def diffusion_loss(logits, x0, x_t, t, mask_id):
+    logits = logits.reshape(-1, logits.size(-1)).float()
+    x0 = x0.reshape(-1)
+    x_t = x_t.reshape(-1)
+    masked = x_t == mask_id
+    if not masked.any():
+        return logits.sum() * 0.0
+
+    ce = F.cross_entropy(logits.float(), x0, reduction="none")
+    eps = 1e-5
+    alpha_t = alpha_cosine(t)
+    alpha_next = alpha_cosine((t + eps).clamp(max=1))
+    alpha_prime = (alpha_next - alpha_t) / eps
+    weight = alpha_prime.abs() / (1 - alpha_t).clamp(min=1e-6)
+    weight = weight.reshape(-1)[0]
+    return ((ce * masked.float() * weight).sum()
+            / masked.float().sum().clamp(min=1))
+
+
+def joint_loss(model, x0, kappa, causal_mask):
+    b, length = x0.shape
+    ar_logits, _ = model(x0, causal_mask)
+    l_ar, metrics = ar_loss(ar_logits, x0)
+
+    t = torch.empty(b, device=x0.device).uniform_(0.05, 0.95)
+    p_lens = torch.randint(length // 4, max(length // 4 + 1, 3 * length // 4), (b,))
+    p_lens = p_lens.clamp(max=length - 1)
+    p_lens_device = p_lens.to(x0.device)
+
+    x_t_full = corrupt(x0, t, model.mask_id, alpha_cosine)
+    positions = torch.arange(length, device=x0.device)[None, :]
+    prefix = positions < p_lens_device[:, None]
+    x_t = torch.where(prefix, x0, x_t_full)
+
+    row = positions[:, :, None]
+    col = positions[:, None, :]
+    p = p_lens_device[:, None, None]
+    tidar = torch.zeros(b, length, length, device=x0.device)
+    tidar.masked_fill_((row < p) & (col < p) & (col > row), float("-inf"))
+    tidar.masked_fill_((row < p) & (col >= p), float("-inf"))
+
+    diff_logits, _ = model(x_t, tidar)
+    l_diff_sum = None
+    for i in range(b):
+        p_len = int(p_lens[i])
+        l_i = diffusion_loss(
+            diff_logits[i:i+1, p_len:, :],
+            x0[i:i+1, p_len:],
+            x_t[i:i+1, p_len:],
+            t[i:i+1],
+            model.mask_id,
+        )
+        l_diff_sum = l_i if l_diff_sum is None else l_diff_sum + l_i
+
+    l_diff = l_diff_sum / b
+    loss = kappa * l_diff + (1 - kappa) * l_ar
+    metrics.update({"loss_ar": l_ar.item(), "loss_diff": l_diff.item(), "loss": loss.item()})
+    return loss, metrics
+
+
+class TokenizedLoader:
+    def __init__(self, nanochat_dir, nanochat_repo, tokenizer, seq_len, batch_size, device,
+                 max_samples, resume_state=None, rank=0, world_size=1):
+        self.nanochat_dir = nanochat_dir
+        self.nanochat_repo = nanochat_repo
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.batch_size = batch_size
+        self.device = device
+        self.max_samples = max_samples
+        self.resume_state = resume_state or {}
+        self.rank = rank
+        self.world_size = world_size
+        self.pq_idx = int(self.resume_state.get("pq_idx", 0))
+        self.rg_idx = int(self.resume_state.get("rg_idx", 0))
+        self.epoch = int(self.resume_state.get("epoch", 1))
+        self.batch_index = int(self.resume_state.get("batch_index", 0))
+        self.document_index = int(self.resume_state.get("document_index", 0))
+
+    def __iter__(self):
+        try:
+            from nanochat.dataset import list_parquet_files
+        except Exception:
+            yield from self._tinystories_loader()
+            return
+
+        try:
+            yield from self._parquet_loader(list_parquet_files)
+        except Exception as exc:
+            print(f"[DATA] NanoChat parquet loader unavailable: {exc}")
+            yield from self._tinystories_loader()
+
+    def state_dict(self):
+        return {
+            "pq_idx": self.pq_idx,
+            "rg_idx": self.rg_idx,
+            "epoch": self.epoch,
+            "batch_index": self.batch_index,
+            "document_index": self.document_index,
+        }
+
+    def _parquet_loader(self, list_parquet_files):
+        import pyarrow.parquet as pq
+
+        paths = list_parquet_files()
+        train_paths = paths[:-1] if len(paths) > 1 else paths
+        if not train_paths:
+            raise RuntimeError("NanoChat base_data ClimbMix shards are missing")
+
+        bos = self.tokenizer.get_bos_token_id()
+        capacity = self.seq_len + 1
+        doc_buffer = []
+        row_buffer = torch.empty((self.batch_size, capacity), dtype=torch.long)
+
+        while True:
+            pq_idx = self.pq_idx if self.epoch == int(self.resume_state.get("epoch", 1)) else 0
+            while pq_idx < len(train_paths):
+                pf = pq.ParquetFile(train_paths[pq_idx])
+                start_rg = self.rg_idx if pq_idx == self.pq_idx else self.rank
+                rg_idx = start_rg
+                self.rg_idx = rg_idx
+                self.pq_idx = pq_idx
+                while rg_idx < pf.num_row_groups:
+                    table = pf.read_row_group(rg_idx)
+                    documents = table.column("text").to_pylist()
+                    encoded = self.tokenizer.encode(documents, prepend=bos, num_threads=4)
+                    for ids in encoded:
+                        doc_buffer.append(ids)
+                        self.document_index += 1
+                        if self.max_samples and self.document_index >= self.max_samples:
+                            break
+
+                    if self.max_samples and self.document_index >= self.max_samples:
+                        break
+
+                    full_rows = 0
+                    while len(doc_buffer) > 0 and full_rows < self.batch_size:
+                        pos = 0
+                        row = row_buffer[full_rows]
+                        while pos < capacity:
+                            remaining = capacity - pos
+                            fit = [i for i, doc in enumerate(doc_buffer)
+                                   if len(doc) <= remaining]
+                            if fit:
+                                best = max(fit, key=lambda i: len(doc_buffer[i]))
+                                doc = doc_buffer.pop(best)
+                                take = len(doc)
+                            else:
+                                shortest = min(range(len(doc_buffer)),
+                                               key=lambda i: len(doc_buffer[i]))
+                                doc = doc_buffer.pop(shortest)
+                                take = remaining
+                                doc = doc[:take]
+                            row[pos:pos + take] = torch.tensor(doc, dtype=torch.long)
+                            pos += take
+                        full_rows += 1
+
+                    if full_rows == self.batch_size:
+                        self.batch_index += 1
+                        batch = row_buffer.to(self.device)
+                        yield batch, self.state_dict()
+                        row_buffer.zero_()
+
+                    self.rg_idx = rg_idx + self.world_size
+                    rg_idx = self.rg_idx
+                    if self.max_samples and self.document_index >= self.max_samples:
+                        break
+                if self.max_samples and self.document_index >= self.max_samples:
+                    break
+                pq_idx += 1
+                self.rg_idx = self.rank
+                self.pq_idx = pq_idx
+            self.epoch += 1
+            self.pq_idx = 0
+            self.rg_idx = self.rank
+            self.resume_state = {}
+
+    def _tinystories_loader(self):
+        try:
+            from datasets import load_dataset
+        except ImportError:
+            raise RuntimeError("Install `datasets` or configure NanoChat parquet data")
+
+        ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
+        capacity = self.seq_len + 1
+        doc_buffer = []
+        row_buffer = torch.empty((self.batch_size, capacity), dtype=torch.long)
+        bos = self.tokenizer.get_bos_token_id()
+        for i, item in enumerate(ds):
+            if self.max_samples and i >= self.max_samples:
+                break
+            if hasattr(self.tokenizer, "encode"):
+                try:
+                    ids = self.tokenizer.encode(item["text"]).ids
+                except AttributeError:
+                    ids = self.tokenizer.encode(item["text"], prepend=bos)
+            else:
+                ids = []
+            if bos is not None and not ids:
+                ids = [bos]
+            elif bos is not None and ids and ids[0] != bos:
+                ids.insert(0, bos)
+            doc_buffer.append(ids)
+            self.document_index += 1
+
+            full_rows = 0
+            while len(doc_buffer) > 0 and full_rows < self.batch_size:
+                pos = 0
+                row = row_buffer[full_rows]
+                while pos < capacity:
+                    remaining = capacity - pos
+                    fit = [j for j, doc in enumerate(doc_buffer) if len(doc) <= remaining]
+                    if fit:
+                        best = max(fit, key=lambda j: len(doc_buffer[j]))
+                        doc = doc_buffer.pop(best)
+                        take = len(doc)
+                    else:
+                        shortest = min(range(len(doc_buffer)), key=lambda j: len(doc_buffer[j]))
+                        doc = doc_buffer.pop(shortest)[:remaining]
+                        take = len(doc)
+                    row[pos:pos + take] = torch.tensor(doc, dtype=torch.long)
+                    pos += take
+                full_rows += 1
+
+            if full_rows == self.batch_size:
+                self.batch_index += 1
+                batch = row_buffer.to(self.device)
+                yield batch, self.state_dict()
+
+
+def get_tokenizer(cfg):
+    if cfg.nanochat_dir:
+        nanochat_repo = cfg.nanochat_dir
+        if nanochat_repo not in sys.path:
+            sys.path.insert(0, nanochat_repo)
+        try:
+            from nanochat.tokenizer import get_tokenizer
+            return get_tokenizer(), nanochat_repo
+        except Exception as exc:
+            print(f"[TOKENIZER] NanoChat tokenizer unavailable: {exc}")
+
+    try:
+        from tokenizers import Tokenizer
+        import glob
+        candidates = glob.glob(os.path.join(cfg.save_dir, "*.json"))
+        if candidates:
+            return Tokenizer.from_file(candidates[0]), None
+    except ImportError:
+        pass
+
+    class TinyStoriesFallback:
+        def __init__(self):
+            try:
+                import tiktoken
+                self.enc = tiktoken.get_encoding("gpt2")
+            except ImportError:
+                raise RuntimeError("Install tiktoken or configure NanoChat")
+
+        def get_bos_token_id(self):
+            return 50256
+
+        def get_vocab_size(self):
+            return 50257
+
+        def encode(self, text, prepend=None, num_threads=4):
+            if isinstance(text, list):
+                return [self._encode_one(t, prepend) for t in text]
+            return self._encode_one(text, prepend)
+
+        def _encode_one(self, text, prepend=None):
+            ids = self.enc.encode(text)
+            if prepend is not None:
+                ids.insert(0, prepend)
+            return ids
+
+        def decode(self, ids):
+            return self.enc.decode(ids)
+
+    return TinyStoriesFallback(), None
+
+
+def tokenizer_vocab_size(tokenizer):
+    if hasattr(tokenizer, "get_vocab_size"):
+        return tokenizer.get_vocab_size()
+    if hasattr(tokenizer, "get_vocab_size"):
+        return tokenizer.get_vocab_size()
+    return 50257
+
+
+def peak_bf16_flops(device):
+    if device.type != "cuda":
+        return float("inf")
+    name = torch.cuda.get_device_name(device).lower()
+    table = (
+        ("b200", 2.25e15), ("b100", 1.8e15),
+        ("h200", 989e12), ("h100", 989e12),
+        ("a100", 312e12), ("l40s", 362e12),
+        ("l4", 121e12), ("5090", 209.5e12),
+        ("4090", 165.2e12), ("3090", 71e12),
+    )
+    for needle, flops in table:
+        if needle in name:
+            return flops
+    return float("inf")
+
+
+def setup_mixed_optimizer(model, cfg, nanochat_repo=None):
+    """Use NanoChat's MuonAdamW when its package is available."""
+    if nanochat_repo:
+        if nanochat_repo not in sys.path:
+            sys.path.insert(0, nanochat_repo)
+        try:
+            from nanochat.optim import MuonAdamW
+
+            embedding_params = [model.embed.weight]
+            value_embedding_params = [
+                block.attn.value_embed.weight for block in model.blocks
+            ]
+            lm_head_params = [model.lm_head.weight]
+            scalar_params = (
+                [model.resid_lambdas, model.x0_lambdas,
+                 model.smear_lambda, model.backout_lambda]
+            )
+            matrix_params = []
+            for block in model.blocks:
+                matrix_params.extend([
+                    block.attn.wq.weight,
+                    block.attn.wk.weight,
+                    block.attn.wv.weight,
+                    block.attn.wo.weight,
+                    block.attn.ve_gate.weight,
+                    block.fc1.weight,
+                    block.fc2.weight,
+                ])
+            matrix_params.append(model.smear_gate.weight)
+            groups = [
+                dict(kind="adamw", params=embedding_params, lr=cfg.lr * 0.3,
+                     betas=(0.8, 0.95), eps=1e-10, weight_decay=0.001),
+                dict(kind="adamw", params=value_embedding_params, lr=cfg.lr * 0.15,
+                     betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01),
+                dict(kind="adamw", params=lm_head_params, lr=cfg.lr * 0.1,
+                     betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01),
+                dict(kind="adamw", params=scalar_params, lr=cfg.lr * 0.5,
+                     betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
+            ]
+            for shape in sorted({p.shape for p in matrix_params}):
+                shaped = [p for p in matrix_params if p.shape == shape]
+                groups.append(dict(
+                    kind="muon", params=shaped, lr=cfg.lr,
+                    momentum=0.95, ns_steps=5, beta2=0.95,
+                    weight_decay=cfg.weight_decay,
+                ))
+            optimizer = MuonAdamW(groups)
+            for group in optimizer.param_groups:
+                group["initial_lr"] = group["lr"]
+            print("[OPT] Using NanoChat MuonAdamW")
+            return optimizer
+        except Exception as exc:
+            print(f"[OPT] Falling back to AdamW: {exc}")
+
+    matrix_params = [p for n, p in model.named_parameters()
+                     if p.ndim == 2 and "embed" not in n]
+    embedding_params = [model.embed.weight]
+    return torch.optim.AdamW([
+        {"params": embedding_params, "lr": cfg.lr * 0.3, "weight_decay": 0.001},
+        {"params": matrix_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay},
+    ], fused=torch.cuda.is_available())
+
+
+def make_batch_loader(document_ids, seq_len, batch_size, device):
+    dataset = torch.empty((0,), dtype=torch.long)
+    for ids in document_ids:
+        dataset = torch.cat((dataset, ids.cpu()))
+    split = (dataset.numel() // (seq_len + 1)) * (seq_len + 1)
+    dataset = dataset[:split].view(-1, seq_len + 1)
+    if dataset.numel() == 0:
+        raise RuntimeError("No training tokens were produced")
+
+    perm = torch.randperm(dataset.size(0))
+    dataset = dataset[perm]
+    for start in range(0, dataset.size(0) - batch_size + 1, batch_size):
+        batch = dataset[start:start + batch_size]
+        yield batch[:, :-1].to(device), batch[:, 1:].to(device)
+
+
+def lr_schedule(step, warmup, warmdown_ratio, final_lr_frac, total_steps, lr):
+    if step < warmup:
+        return lr * (step + 1) / max(1, warmup)
+    warmdown_start = int(total_steps * (1.0 - warmdown_ratio))
+    if step < warmdown_start:
+        return lr
+    progress = (step - warmdown_start) / max(1, total_steps - warmdown_start)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return lr * (final_lr_frac + (1.0 - final_lr_frac) * cosine)
+
+
+@torch.no_grad()
+def greedy_generate(model, tokenizer, prompt, max_tokens, device):
+    model.eval()
+    try:
+        encoded = tokenizer.encode(prompt)
+        ids = encoded.ids if hasattr(encoded, "ids") else encoded
+    except Exception:
+        ids = []
+    if not ids:
+        bos = getattr(tokenizer, "get_bos_token_id", lambda: 0)()
+        ids = [bos]
+    generated = torch.tensor([ids], dtype=torch.long, device=device)
+
+    for _ in range(max_tokens):
+        logits, _ = model(generated, make_causal_mask(generated.size(1), device))
+        next_token = logits[:, -1].argmax(dim=-1, keepdim=True)
+        generated = torch.cat((generated, next_token), dim=1)
+
+    try:
+        return tokenizer.decode(generated[0].tolist())
+    except Exception:
+        return str(generated[0].tolist())
+
+
+def atomic_torch_save(payload, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temp_path = path + ".tmp"
+    torch.save(payload, temp_path)
+    os.replace(temp_path, path)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--max-samples", type=int, default=10000)
+    parser.add_argument("--seq-len", type=int, default=256)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--device", default="")
+    parser.add_argument("--nanochat-dir", default=r"C:\Users\KIIT\Downloads\sg_indian models\model-research\nanochat")
+    parser.add_argument("--save-dir", default="./hbd_optimized_checkpoints")
+    parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--num-steps", type=int, default=1000)
+    parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--eval-tokens", type=int, default=10000)
+    parser.add_argument("--fp8", action="store_true")
+    parser.add_argument("--total-batch-size", type=int, default=-1)
+    parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--prompt", default="")
+    parser.add_argument("--generate-tokens", type=int, default=0)
+    parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--save-every", type=int, default=500)
+    args = parser.parse_args()
+
+    cfg = Config(
+        epochs=args.epochs,
+        max_samples=args.max_samples,
+        seq_len=args.seq_len,
+        batch_size=args.batch_size,
+        device=args.device,
+        nanochat_dir=args.nanochat_dir,
+        save_dir=args.save_dir,
+        compile_model=args.compile,
+        resume=args.resume,
+        num_steps=args.num_steps,
+        smoke_test=args.smoke_test,
+        eval_tokens=args.eval_tokens,
+        fp8=args.fp8,
+        total_batch_size=args.total_batch_size,
+        log_every=args.log_every,
+        save_every=args.save_every,
+    )
+    cfg, device = auto_hardware(cfg)
+
+    ddp_rank = 0
+    world_size = 1
+    if all(k in os.environ for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE")):
+        ddp_rank = int(os.environ["RANK"])
+        world_size = int(os.environ["WORLD_SIZE"])
+        if torch.cuda.is_available():
+            device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+            torch.cuda.set_device(device)
+            torch.distributed.init_process_group(
+                backend="nccl",
+                device_id=device,
+            )
+            cfg.batch_size = max(1, cfg.batch_size)
+            if cfg.total_batch_size > 0:
+                micro_tokens = cfg.batch_size * cfg.seq_len * world_size
+                cfg.grad_accum_steps = max(
+                    1,
+                    math.ceil(cfg.total_batch_size / max(1, micro_tokens)),
+                )
+    if ddp_rank == 0:
+        torch.manual_seed(42)
+        random.seed(42)
+        np.random.seed(42)
+        if hasattr(torch, "use_deterministic_algorithms"):
+            torch.use_deterministic_algorithms(False)
+
+    if cfg.smoke_test:
+        class SmokeTokenizer:
+            def get_vocab_size(self):
+                return 256
+
+            def get_bos_token_id(self):
+                return 4
+
+        tokenizer = SmokeTokenizer()
+        nanochat_repo = None
+        cfg.nanochat_dir = ""
+    else:
+        tokenizer, nanochat_repo = get_tokenizer(cfg)
+    vocab_size = tokenizer_vocab_size(tokenizer)
+    mask_id = vocab_size
+    if hasattr(torch, "device") and hasattr(torch.nn.Module, "to_empty"):
+        try:
+            with torch.device("meta"):
+                model = OptimizedHybridCopulaLM(cfg, vocab_size, mask_id)
+            model.to_empty(device=device)
+            model.init_weights()
+        except Exception as exc:
+            print(f"[INIT] Meta-device init unavailable, using direct init: {exc}")
+            model = OptimizedHybridCopulaLM(cfg, vocab_size, mask_id).to(device)
+    else:
+        model = OptimizedHybridCopulaLM(cfg, vocab_size, mask_id).to(device)
+    if cfg.fp8:
+        if device.type != "cuda" or torch.cuda.get_device_capability()[0] < 9:
+            print("[FP8] Hopper-class GPU required; keeping BF16")
+        else:
+            try:
+                sys.path.insert(0, cfg.nanochat_dir)
+                from nanochat.fp8 import convert_to_float8_training
+                model = convert_to_float8_training(
+                    model,
+                    module_filter_fn=lambda mod, fqn: (
+                        mod.in_features % 16 == 0
+                        and mod.out_features % 16 == 0
+                        and mod.in_features >= 128
+                        and mod.out_features >= 128
+                    ),
+                )
+                print("[FP8] Tensorwise FP8 matmuls enabled")
+            except Exception as exc:
+                print(f"[FP8] Falling back to BF16: {exc}")
+    optimizer = setup_mixed_optimizer(model, cfg, nanochat_repo)
+
+    if cfg.compile_model and hasattr(torch, "compile"):
+        model = torch.compile(model)
+
+    if world_size > 1:
+        model = torch.nn.parallel.DistributedDataParallel(
+            model,
+            device_ids=[device.index] if device.type == "cuda" else None,
+        )
+
+    print(f"[MODEL] parameters={sum(p.numel() for p in model.parameters()):,}")
+    print(f"[DATA] device={device}, vocab={vocab_size}, seq_len={cfg.seq_len}")
+
+    os.makedirs(cfg.save_dir, exist_ok=True)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    causal_mask = make_causal_mask(cfg.seq_len, device)
+
+    global_step = 0
+    dataloader_state = None
+    if cfg.resume:
+        resume_path = os.path.join(cfg.save_dir, "hbd_optimized_latest.pt")
+        if os.path.isfile(resume_path):
+            checkpoint = torch.load(resume_path, map_location=device, weights_only=False)
+            state = checkpoint["model_state_dict"]
+            normalized = {}
+            for key, value in state.items():
+                key = key.removeprefix("_orig_mod.")
+                key = key.removeprefix("module.")
+                normalized[key] = value
+            state = normalized
+            raw_model = model.module if hasattr(model, "module") else model
+            raw_model = getattr(raw_model, "_orig_mod", raw_model)
+            raw_model.load_state_dict(state)
+            if "optimizer_state_dict" in checkpoint:
+                optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            global_step = int(checkpoint.get("step", 0)) * cfg.grad_accum_steps
+            dataloader_state = checkpoint.get("dataloader_state")
+            rng = checkpoint.get("rng_state")
+            if rng:
+                random.setstate(rng["python"])
+                torch.set_rng_state(rng["torch"])
+                np.random.set_state(rng["numpy"])
+                if rng["cuda"] is not None and torch.cuda.is_available():
+                    torch.cuda.set_rng_state_all(rng["cuda"])
+            if ddp_rank == 0:
+                print(f"[RESUME] Loaded step {global_step} from {resume_path}")
+
+    loader = TokenizedLoader(
+        cfg.nanochat_dir, nanochat_repo, tokenizer, cfg.seq_len,
+        cfg.batch_size, device, cfg.max_samples,
+        resume_state=dataloader_state,
+        rank=ddp_rank,
+        world_size=world_size,
+    )
+    if args.eval_only:
+        bpb = evaluate_bpb(
+            model, iter(loader), causal_mask, device, cfg.eval_tokens
+        )
+        if ddp_rank == 0:
+            print(f"[EVAL] BPB={bpb:.4f}")
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+        return
+    if args.generate_tokens > 0:
+        text = greedy_generate(
+            model, tokenizer, args.prompt, args.generate_tokens, device
+        )
+        if ddp_rank == 0:
+            print(text)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+        return
+    total_steps = cfg.num_steps * cfg.grad_accum_steps
+    optimizer.zero_grad(set_to_none=True)
+    start_time = time.time()
+
+    model.train()
+    batch_iterator = None if cfg.smoke_test else iter(loader)
+    opt_step = global_step // cfg.grad_accum_steps
+    if cfg.smoke_test:
+        cfg.num_steps = min(cfg.num_steps, 5)
+    while opt_step < cfg.num_steps:
+        if cfg.smoke_test:
+            batch_with_inputs = torch.randint(
+                5,
+                vocab_size,
+                (cfg.batch_size, cfg.seq_len + 1),
+                device=device,
+            )
+        else:
+            try:
+                batch_with_inputs, dataloader_state = next(batch_iterator)
+            except StopIteration:
+                batch_iterator = iter(loader)
+                continue
+
+        batch = batch_with_inputs[:, :-1]
+        if batch.size(0) != cfg.batch_size:
+            continue
+
+        progress = global_step / max(total_steps, 1)
+        kappa = 0.1 + 0.5 * progress
+        with torch.amp.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+            enabled=(device.type == "cuda"),
+        ):
+            loss, metrics = joint_loss(model, batch, kappa, causal_mask)
+            loss = loss / cfg.grad_accum_steps
+
+        scaler.scale(loss).backward()
+        global_step += 1
+
+        if global_step % cfg.grad_accum_steps != 0:
+            continue
+
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        lr = lr_schedule(
+            global_step // cfg.grad_accum_steps,
+            cfg.warmup_steps,
+            cfg.warmdown_ratio,
+            cfg.final_lr_frac,
+            max(1, cfg.num_steps),
+            cfg.lr,
+        )
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
+
+        opt_step = global_step // cfg.grad_accum_steps
+        if opt_step % cfg.log_every == 0:
+            elapsed = time.time() - start_time
+            throughput = (
+                cfg.batch_size * cfg.seq_len * cfg.grad_accum_steps / max(elapsed, 1e-6)
+            )
+            if ddp_rank == 0:
+                param_count = sum(p.numel() for p in model.parameters())
+                flops_per_second = 6 * param_count * throughput
+                peak = peak_bf16_flops(device)
+                mfu = 0.0 if peak == float("inf") else 100 * flops_per_second / (peak * world_size)
+                print(
+                    f"[step={opt_step}] "
+                    f"loss={metrics['loss']:.3f} ar={metrics['loss_ar']:.3f} "
+                    f"diff={metrics['loss_diff']:.3f} acc={metrics['ar_acc']:.2%} "
+                    f"tok/s={throughput:.0f}"
+                    + (f" mfu={mfu:.2f}% " if peak != float("inf") else "")
+                )
+            start_time = time.time()
+
+        if ddp_rank == 0 and opt_step and opt_step % cfg.save_every == 0:
+            path = os.path.join(cfg.save_dir, f"hbd_step_{opt_step}.pt")
+            atomic_torch_save({
+                "step": opt_step,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "config": cfg.__dict__,
+                "dataloader_state": dataloader_state,
+                "rng_state": {
+                    "python": random.getstate(),
+                    "torch": torch.get_rng_state(),
+                    "numpy": np.random.get_state(),
+                    "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                },
+            }, path)
+            print(f"[SAVE] {path}")
+
+    if ddp_rank == 0:
+        final_path = os.path.join(cfg.save_dir, "hbd_optimized_latest.pt")
+        atomic_torch_save({
+            "step": opt_step if "opt_step" in locals() else 0,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "config": cfg.__dict__,
+            "dataloader_state": dataloader_state,
+            "rng_state": {
+                "python": random.getstate(),
+                "torch": torch.get_rng_state(),
+                "numpy": np.random.get_state(),
+                "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            },
+        }, final_path)
+        if cfg.smoke_test:
+            smoke_eval = [
+                torch.randint(
+                    5, vocab_size,
+                    (cfg.batch_size, cfg.seq_len + 1),
+                    device=device,
+                )
+                for _ in range(4)
+            ]
+            bpb = evaluate_bpb(
+                model, smoke_eval, causal_mask, device, cfg.eval_tokens
+            )
+        else:
+            bpb = evaluate_bpb(
+                model, iter(loader), causal_mask, device, cfg.eval_tokens
+            )
+        print(f"[METRIC] BPB={bpb:.4f}")
+        print(f"[DONE] Saved {final_path}")
+
+
+if __name__ == "__main__":
+    main()
