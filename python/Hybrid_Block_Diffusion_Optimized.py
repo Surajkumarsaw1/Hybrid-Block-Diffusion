@@ -1197,7 +1197,11 @@ def lr_schedule(step, warmup, warmdown_ratio, final_lr_frac, total_steps, lr):
 
 
 @torch.no_grad()
-def greedy_generate(model, tokenizer, prompt, max_tokens, device):
+def greedy_generate(model, tokenizer, prompt, max_tokens, device,
+                    temperature=0.7, top_p=0.9, max_context=256):
+    """Autoregressive generation. temperature<=0 gives greedy decoding.
+    Sampling uses temperature + nucleus (top-p); stops at the BOS/end-of-text
+    token; the context is cropped to the last `max_context` tokens."""
     model.eval()
     try:
         encoded = tokenizer.encode(prompt)
@@ -1213,8 +1217,22 @@ def greedy_generate(model, tokenizer, prompt, max_tokens, device):
     generated = torch.tensor([ids], dtype=torch.long, device=device)
 
     for _ in range(max_tokens):
-        logits, _ = model(generated, make_causal_mask(generated.size(1), device))
-        next_token = logits[:, -1].argmax(dim=-1, keepdim=True)
+        ctx = generated[:, -max_context:]
+        logits, _ = model(ctx, make_causal_mask(ctx.size(1), device))
+        last = logits[:, -1].float()
+        if temperature is None or temperature <= 0:
+            next_token = last.argmax(dim=-1, keepdim=True)
+        else:
+            probs = torch.softmax(last / temperature, dim=-1)
+            sorted_probs, sorted_idx = probs.sort(dim=-1, descending=True)
+            # drop tokens outside the smallest set whose mass reaches top_p
+            outside = (sorted_probs.cumsum(dim=-1) - sorted_probs) > top_p
+            sorted_probs = sorted_probs.masked_fill(outside, 0.0)
+            sorted_probs = sorted_probs / sorted_probs.sum(dim=-1, keepdim=True)
+            choice = torch.multinomial(sorted_probs, 1)
+            next_token = sorted_idx.gather(-1, choice)
+        if bos is not None and int(next_token.item()) == bos:
+            break  # end of story; do not append the stop token
         generated = torch.cat((generated, next_token), dim=1)
 
     try:
@@ -1257,6 +1275,10 @@ def main():
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--prompt", default="")
     parser.add_argument("--generate-tokens", type=int, default=0)
+    parser.add_argument("--temperature", type=float, default=0.7,
+                        help="Sampling temperature for --generate-tokens (0 = greedy)")
+    parser.add_argument("--top-p", type=float, default=0.9,
+                        help="Nucleus sampling threshold for --generate-tokens")
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--core-every", type=int, default=-1)
@@ -1488,7 +1510,9 @@ def main():
         return
     if args.generate_tokens > 0:
         text = greedy_generate(
-            model, tokenizer, args.prompt, args.generate_tokens, device
+            model, tokenizer, args.prompt, args.generate_tokens, device,
+            temperature=args.temperature, top_p=args.top_p,
+            max_context=cfg.seq_len,
         )
         if ddp_rank == 0:
             print(text)
@@ -1527,7 +1551,7 @@ def main():
         with torch.amp.autocast(
             device_type=device.type,
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-            enabled=(device.type == "cuda"),
+            enabled=(device.type == "cuda" and torch.cuda.get_device_capability()[0] >= 8),
         ):
             loss, metrics = joint_loss(model, batch, kappa, causal_mask)
             loss = loss / cfg.grad_accum_steps
