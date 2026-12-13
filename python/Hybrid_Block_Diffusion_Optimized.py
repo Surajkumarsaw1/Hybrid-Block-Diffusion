@@ -1187,10 +1187,12 @@ def main():
             rng = checkpoint.get("rng_state")
             if rng:
                 random.setstate(rng["python"])
-                torch.set_rng_state(rng["torch"])
+                torch.set_rng_state(rng["torch"].cpu())
                 np.random.set_state(rng["numpy"])
                 if rng["cuda"] is not None and torch.cuda.is_available():
-                    torch.cuda.set_rng_state_all(rng["cuda"])
+                    torch.cuda.set_rng_state_all(
+                        [state.cpu() for state in rng["cuda"]]
+                    )
             if ddp_rank == 0:
                 print(f"[RESUME] Loaded step {global_step} from {resume_path}")
 
