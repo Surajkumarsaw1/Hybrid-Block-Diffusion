@@ -50,6 +50,7 @@ This file tracks remaining NanoChat-inspired optimizations for
 - [ ] Add fused/compiled stable training subgraphs
 - [x] Add evaluation-only and greedy generation entry points
 - [x] Add a smoke-test mode with no network/dataset dependency
+- [x] Add Google Drive TinyStories text-cache support with download progress
 
 ## Implementation Order
 

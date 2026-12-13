@@ -13,6 +13,7 @@ import sys
 import time
 import random
 import shutil
+import json
 import numpy as np
 from dataclasses import dataclass
 
@@ -59,6 +60,7 @@ class Config:
     total_batch_size: int = -1
     core_every: int = -1
     core_max_per_task: int = -1
+    dataset_cache_dir: str = ""
 
 
 def rms_norm(x):
@@ -532,7 +534,8 @@ def joint_loss(model, x0, kappa, causal_mask):
 
 class TokenizedLoader:
     def __init__(self, nanochat_dir, nanochat_repo, tokenizer, seq_len, batch_size, device,
-                 max_samples, resume_state=None, rank=0, world_size=1):
+                 max_samples, resume_state=None, rank=0, world_size=1,
+                 dataset_cache_dir=""):
         self.nanochat_dir = nanochat_dir
         self.nanochat_repo = nanochat_repo
         self.tokenizer = tokenizer
@@ -548,6 +551,7 @@ class TokenizedLoader:
         self.epoch = int(self.resume_state.get("epoch", 1))
         self.batch_index = int(self.resume_state.get("batch_index", 0))
         self.document_index = int(self.resume_state.get("document_index", 0))
+        self.dataset_cache_dir = dataset_cache_dir
 
     def __iter__(self):
         try:
@@ -657,24 +661,71 @@ class TokenizedLoader:
         except ImportError:
             raise RuntimeError("Install `datasets` or configure NanoChat parquet data")
 
-        ds = load_dataset(
-            "roneneldan/TinyStories",
-            split="train",
-            streaming=True,
-            token=os.environ.get("HF_TOKEN"),
-        )
+        cache_dir = self.dataset_cache_dir or "./hbd_optimized_checkpoints"
+        os.makedirs(cache_dir, exist_ok=True)
+        label = str(self.max_samples) if self.max_samples else "full"
+        cache_path = os.path.join(cache_dir, f"tinystories_{label}_v2.json")
+
+        if os.path.isfile(cache_path):
+            size_mb = os.path.getsize(cache_path) / (1024 ** 2)
+            print(
+                f"[DATA] Loading cached TinyStories from {cache_path} "
+                f"({size_mb:.1f} MB)",
+                flush=True,
+            )
+            with open(cache_path, "r", encoding="utf-8") as cache_file:
+                texts = json.load(cache_file)
+            print(f"[DATA] Loaded {len(texts):,} cached stories", flush=True)
+        else:
+            ds = load_dataset(
+                "roneneldan/TinyStories",
+                split="train",
+                streaming=True,
+                token=os.environ.get("HF_TOKEN"),
+            )
+            texts = []
+            skipped = 0
+            target = self.max_samples if self.max_samples else None
+            print(
+                f"[DATA] Streaming TinyStories target={target or 'full'}",
+                flush=True,
+            )
+            for i, item in enumerate(ds):
+                text = str(item.get("text", "")).strip()
+                if len(text) < 20:
+                    skipped += 1
+                    continue
+                texts.append(text)
+                fetched = len(texts)
+                report_every = 1000 if target and target <= 10000 else 10000
+                if fetched % report_every == 0:
+                    pct = f" ({100 * fetched // target}%)" if target else ""
+                    print(
+                        f"[DATA] fetched {fetched:,} stories "
+                        f"skipped={skipped:,}{pct}",
+                        flush=True,
+                    )
+                if target and fetched >= target:
+                    break
+            print(
+                f"[DATA] Download complete: {len(texts):,} stories "
+                f"skipped={skipped:,}",
+                flush=True,
+            )
+            with open(cache_path, "w", encoding="utf-8") as cache_file:
+                json.dump(texts, cache_file)
+            print(f"[DATA] Saved cache to {cache_path}", flush=True)
+
         capacity = self.seq_len + 1
         doc_buffer = []
         row_buffer = torch.empty((self.batch_size, capacity), dtype=torch.long)
         bos = self.tokenizer.get_bos_token_id()
-        for i, item in enumerate(ds):
-            if self.max_samples and i >= self.max_samples:
-                break
+        for i, text in enumerate(texts):
             if hasattr(self.tokenizer, "encode"):
                 try:
-                    ids = self.tokenizer.encode(item["text"]).ids
+                    ids = self.tokenizer.encode(text).ids
                 except AttributeError:
-                    ids = self.tokenizer.encode(item["text"], prepend=bos)
+                    ids = self.tokenizer.encode(text, prepend=bos)
             else:
                 ids = []
             if bos is not None and not ids:
@@ -795,6 +846,23 @@ def setup_huggingface_auth():
         print("[HF] Authenticated from configured secret")
     except Exception as exc:
         print(f"[HF] Token configured but authentication setup failed: {exc}")
+
+
+def setup_colab_dataset_cache(cfg):
+    if cfg.dataset_cache_dir:
+        cache_dir = cfg.dataset_cache_dir
+    else:
+        cache_dir = cfg.save_dir
+        try:
+            from google.colab import drive
+            drive.mount("/content/drive", force_remount=False)
+            cache_dir = "/content/drive/MyDrive/HBD-LM-Dataset"
+        except Exception as exc:
+            print(f"[DATA] Google Drive cache unavailable: {exc}")
+
+    os.makedirs(cache_dir, exist_ok=True)
+    cfg.dataset_cache_dir = cache_dir
+    print(f"[DATA] Persistent cache: {cache_dir}", flush=True)
 
 
 def peak_bf16_flops(device):
@@ -958,6 +1026,7 @@ def main():
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--core-every", type=int, default=-1)
     parser.add_argument("--core-max-per-task", type=int, default=-1)
+    parser.add_argument("--dataset-cache-dir", default="")
     args = parser.parse_args()
     setup_huggingface_auth()
 
@@ -980,8 +1049,10 @@ def main():
         save_every=args.save_every,
         core_every=args.core_every,
         core_max_per_task=args.core_max_per_task,
+        dataset_cache_dir=args.dataset_cache_dir,
     )
     cfg, device = auto_hardware(cfg)
+    setup_colab_dataset_cache(cfg)
 
     ddp_rank = 0
     world_size = 1
@@ -1108,6 +1179,7 @@ def main():
         resume_state=dataloader_state,
         rank=ddp_rank,
         world_size=world_size,
+        dataset_cache_dir=cfg.dataset_cache_dir,
     )
     if args.eval_only:
         bpb = evaluate_bpb(
