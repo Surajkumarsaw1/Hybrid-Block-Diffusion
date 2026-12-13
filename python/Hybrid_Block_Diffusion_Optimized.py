@@ -7,6 +7,7 @@ ReLU-squared MLP, PyTorch SDPA, BF16 compute, and BOS-aligned data loading.
 """
 
 import argparse
+import hashlib
 import math
 import os
 import sys
@@ -556,6 +557,10 @@ class TokenizedLoader:
         self.dataset_cache_dir = dataset_cache_dir
 
     def __iter__(self):
+        if not self.nanochat_dir:
+            yield from self._tinystories_loader()
+            return
+
         try:
             from nanochat.dataset import list_parquet_files
         except Exception:
@@ -658,65 +663,13 @@ class TokenizedLoader:
             self.resume_state = {}
 
     def _tinystories_loader(self):
-        try:
-            from datasets import load_dataset
-        except ImportError:
-            raise RuntimeError("Install `datasets` or configure NanoChat parquet data")
-
         cache_dir = self.dataset_cache_dir or "./hbd_25m_checkpoints"
-        os.makedirs(cache_dir, exist_ok=True)
-        label = str(self.max_samples) if self.max_samples else "full"
-        cache_path = os.path.join(cache_dir, f"tinystories_{label}_v2.json")
-
-        if os.path.isfile(cache_path):
-            size_mb = os.path.getsize(cache_path) / (1024 ** 2)
-            print(
-                f"[DATA] Loading cached TinyStories from {cache_path} "
-                f"({size_mb:.1f} MB)",
-                flush=True,
-            )
-            with open(cache_path, "r", encoding="utf-8") as cache_file:
-                texts = json.load(cache_file)
-            print(f"[DATA] Loaded {len(texts):,} cached stories", flush=True)
-        else:
-            ds = load_dataset(
-                "roneneldan/TinyStories",
-                split="train",
-                streaming=True,
-                token=os.environ.get("HF_TOKEN"),
-            )
-            texts = []
-            skipped = 0
-            target = self.max_samples if self.max_samples else None
-            print(
-                f"[DATA] Streaming TinyStories target={target or 'full'}",
-                flush=True,
-            )
-            for i, item in enumerate(ds):
-                text = str(item.get("text", "")).strip()
-                if len(text) < 20:
-                    skipped += 1
-                    continue
-                texts.append(text)
-                fetched = len(texts)
-                report_every = 1000 if target and target <= 10000 else 10000
-                if fetched % report_every == 0:
-                    pct = f" ({100 * fetched // target}%)" if target else ""
-                    print(
-                        f"[DATA] fetched {fetched:,} stories "
-                        f"skipped={skipped:,}{pct}",
-                        flush=True,
-                    )
-                if target and fetched >= target:
-                    break
-            print(
-                f"[DATA] Download complete: {len(texts):,} stories "
-                f"skipped={skipped:,}",
-                flush=True,
-            )
-            with open(cache_path, "w", encoding="utf-8") as cache_file:
-                json.dump(texts, cache_file)
-            print(f"[DATA] Saved cache to {cache_path}", flush=True)
+        token_cache_path, token_cache = get_or_create_tinystories_token_cache(
+            cache_dir, self.max_samples, self.tokenizer
+        )
+        print(f"[DATA] Using token cache: {token_cache_path}", flush=True)
+        token_ids = token_cache["token_ids"]
+        offsets = token_cache["offsets"]
 
         capacity = self.seq_len + 1
         bos = self.tokenizer.get_bos_token_id()
@@ -737,19 +690,10 @@ class TokenizedLoader:
                 return batch, self.state_dict()
             return None
 
-        for i, text in enumerate(texts):
-            if hasattr(self.tokenizer, "encode"):
-                try:
-                    encoded = self.tokenizer.encode(text)
-                    ids = encoded.ids if hasattr(encoded, "ids") else encoded
-                except TypeError:
-                    ids = self.tokenizer.encode(text, prepend=bos)
-            else:
-                ids = []
-            ids = list(ids)
-            if bos is not None and (not ids or ids[0] != bos):
-                ids.insert(0, bos)
-
+        for i in range(offsets.numel() - 1):
+            start = int(offsets[i].item())
+            end = int(offsets[i + 1].item())
+            ids = token_ids[start:end].tolist()
             while ids:
                 remaining = capacity - row_pos
                 if len(ids) > remaining and row_pos:
@@ -769,9 +713,9 @@ class TokenizedLoader:
                         yield result
 
             self.document_index += 1
-            if self.document_index % 1000 == 0:
+            if (i + 1) % 10000 == 0:
                 print(
-                    f"[DATA] tokenized {self.document_index:,} stories",
+                    f"[DATA] packed {i + 1:,} cached tokenized stories",
                     flush=True,
                 )
 
@@ -843,6 +787,200 @@ def tokenizer_vocab_size(tokenizer):
     if hasattr(tokenizer, "get_vocab_size"):
         return tokenizer.get_vocab_size()
     return 50257
+
+
+def _tokenizer_cache_fingerprint(tokenizer):
+    bos = tokenizer.get_bos_token_id()
+    descriptor = {
+        "class": f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}",
+        "vocab_size": tokenizer_vocab_size(tokenizer),
+        "bos_id": bos,
+    }
+    if hasattr(tokenizer, "to_str"):
+        serialized = tokenizer.to_str()
+        descriptor["serialized_sha256"] = hashlib.sha256(
+            serialized.encode("utf-8")
+        ).hexdigest()
+    else:
+        encoding_name = getattr(getattr(tokenizer, "enc", None), "name", None)
+        if encoding_name:
+            descriptor["encoding_name"] = encoding_name
+        else:
+            descriptor["probes"] = [
+                _encode_tinystories_text(tokenizer, text, bos)
+                for text in (
+                    "Once upon a time, Lily found a little red ball.",
+                    "The quick brown fox jumps over the lazy dog.",
+                    "TinyStories: café, naïve, and 東京.",
+                )
+            ]
+    return hashlib.sha256(
+        json.dumps(descriptor, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+
+
+def _encode_tinystories_text(tokenizer, text, bos):
+    if hasattr(tokenizer, "encode"):
+        try:
+            encoded = tokenizer.encode(text)
+            ids = encoded.ids if hasattr(encoded, "ids") else encoded
+        except TypeError:
+            ids = tokenizer.encode(text, prepend=bos)
+    else:
+        ids = []
+    ids = list(ids)
+    if bos is not None and (not ids or ids[0] != bos):
+        ids.insert(0, bos)
+    return [int(token_id) for token_id in ids]
+
+
+def _tinystories_text_cache_path(cache_dir, max_samples):
+    label = str(max_samples) if max_samples else "full"
+    return os.path.join(cache_dir, f"tinystories_{label}_v2.json")
+
+
+def _load_tinystories_texts(cache_dir, max_samples):
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = _tinystories_text_cache_path(cache_dir, max_samples)
+
+    if os.path.isfile(cache_path):
+        size_mb = os.path.getsize(cache_path) / (1024 ** 2)
+        print(
+            f"[DATA] Loading cached TinyStories from {cache_path} "
+            f"({size_mb:.1f} MB)",
+            flush=True,
+        )
+        with open(cache_path, "r", encoding="utf-8") as cache_file:
+            texts = json.load(cache_file)
+        print(f"[DATA] Loaded {len(texts):,} cached stories", flush=True)
+        return texts, cache_path
+
+    try:
+        from datasets import load_dataset
+    except ImportError as exc:
+        raise RuntimeError(
+            "Install `datasets` or provide a cached TinyStories JSON file"
+        ) from exc
+
+    ds = load_dataset(
+        "roneneldan/TinyStories",
+        split="train",
+        streaming=True,
+        token=os.environ.get("HF_TOKEN"),
+    )
+    texts = []
+    skipped = 0
+    target = max_samples if max_samples else None
+    print(
+        f"[DATA] Streaming TinyStories target={target or 'full'}",
+        flush=True,
+    )
+    for item in ds:
+        text = str(item.get("text", "")).strip()
+        if len(text) < 20:
+            skipped += 1
+            continue
+        texts.append(text)
+        fetched = len(texts)
+        report_every = 1000 if target and target <= 10000 else 10000
+        if fetched % report_every == 0:
+            pct = f" ({100 * fetched // target}%)" if target else ""
+            print(
+                f"[DATA] fetched {fetched:,} stories "
+                f"skipped={skipped:,}{pct}",
+                flush=True,
+            )
+        if target and fetched >= target:
+            break
+    print(
+        f"[DATA] Download complete: {len(texts):,} stories "
+        f"skipped={skipped:,}",
+        flush=True,
+    )
+    with open(cache_path, "w", encoding="utf-8") as cache_file:
+        json.dump(texts, cache_file)
+    print(f"[DATA] Saved cache to {cache_path}", flush=True)
+    return texts, cache_path
+
+
+def get_or_create_tinystories_token_cache(cache_dir, max_samples, tokenizer):
+    os.makedirs(cache_dir, exist_ok=True)
+    text_cache_path = _tinystories_text_cache_path(cache_dir, max_samples)
+    texts = None
+    if not os.path.isfile(text_cache_path):
+        texts, text_cache_path = _load_tinystories_texts(cache_dir, max_samples)
+    text_stat = os.stat(text_cache_path)
+    fingerprint = _tokenizer_cache_fingerprint(tokenizer)
+    label = str(max_samples) if max_samples else "full"
+    token_cache_path = os.path.join(
+        cache_dir, f"tinystories_{label}_v2_tokens_{fingerprint}.pt"
+    )
+    metadata = {
+        "format_version": 1,
+        "text_cache_path": os.path.abspath(text_cache_path),
+        "text_cache_size": text_stat.st_size,
+        "text_cache_mtime_ns": text_stat.st_mtime_ns,
+        "max_samples": max_samples,
+        "tokenizer_fingerprint": fingerprint,
+        "vocab_size": tokenizer_vocab_size(tokenizer),
+        "bos_id": tokenizer.get_bos_token_id(),
+    }
+
+    if os.path.isfile(token_cache_path):
+        payload = torch.load(
+            token_cache_path, map_location="cpu", weights_only=True
+        )
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Invalid TinyStories token cache: {token_cache_path}")
+        if payload.get("metadata") == metadata:
+            token_ids = payload.get("token_ids")
+            offsets = payload.get("offsets")
+            if (
+                not torch.is_tensor(token_ids)
+                or token_ids.dtype != torch.int32
+                or token_ids.ndim != 1
+                or not torch.is_tensor(offsets)
+                or offsets.dtype != torch.int64
+                or offsets.ndim != 1
+                or offsets.numel() < 1
+                or int(offsets[0].item()) != 0
+                or int(offsets[-1].item()) != token_ids.numel()
+                or not torch.all(offsets[1:] >= offsets[:-1]).item()
+            ):
+                raise RuntimeError(
+                    f"Malformed TinyStories token cache: {token_cache_path}"
+                )
+            print(
+                f"[DATA] Loaded tokenized cache: {token_ids.numel():,} tokens "
+                f"from {offsets.numel() - 1:,} stories",
+                flush=True,
+            )
+            return token_cache_path, payload
+        print("[DATA] Token cache metadata changed; rebuilding", flush=True)
+
+    if texts is None:
+        texts, _ = _load_tinystories_texts(cache_dir, max_samples)
+    bos = tokenizer.get_bos_token_id()
+    flat_token_ids = []
+    offsets = [0]
+    for index, text in enumerate(texts, start=1):
+        flat_token_ids.extend(_encode_tinystories_text(tokenizer, text, bos))
+        offsets.append(len(flat_token_ids))
+        if index % 1000 == 0:
+            print(f"[DATA] tokenized {index:,}/{len(texts):,} stories", flush=True)
+
+    payload = {
+        "metadata": metadata,
+        "token_ids": torch.tensor(flat_token_ids, dtype=torch.int32),
+        "offsets": torch.tensor(offsets, dtype=torch.int64),
+    }
+    atomic_torch_save(payload, token_cache_path)
+    print(
+        f"[DATA] Saved tokenized cache: {token_cache_path} "
+        f"({len(flat_token_ids):,} tokens)",
+        flush=True,
+    )
+    return token_cache_path, payload
 
 
 def setup_huggingface_auth():
@@ -1048,6 +1186,11 @@ def main():
     parser.add_argument("--core-every", type=int, default=-1)
     parser.add_argument("--core-max-per-task", type=int, default=-1)
     parser.add_argument("--dataset-cache-dir", default="")
+    parser.add_argument(
+        "--prepare-token-cache",
+        action="store_true",
+        help="Tokenize cached TinyStories on CPU, save the token cache, and exit",
+    )
     args = parser.parse_args()
     setup_huggingface_auth()
 
@@ -1077,6 +1220,24 @@ def main():
     )
     cfg, device = auto_hardware(cfg)
     setup_colab_dataset_cache(cfg)
+
+    if args.prepare_token_cache:
+        if args.smoke_test:
+            raise ValueError("--prepare-token-cache cannot be combined with --smoke-test")
+        if cfg.nanochat_dir:
+            raise ValueError(
+                "TinyStories token-cache preparation requires --nanochat-dir \"\""
+            )
+        tokenizer, _ = get_tokenizer(cfg)
+        token_cache_path, token_cache = get_or_create_tinystories_token_cache(
+            cfg.dataset_cache_dir, cfg.max_samples, tokenizer
+        )
+        print(
+            f"[DATA] Token cache ready: {token_cache_path} "
+            f"({token_cache['token_ids'].numel():,} tokens)",
+            flush=True,
+        )
+        return
 
     ddp_rank = 0
     world_size = 1

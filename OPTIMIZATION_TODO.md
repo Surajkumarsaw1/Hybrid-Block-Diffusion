@@ -51,6 +51,7 @@ This file tracks remaining NanoChat-inspired optimizations for
 - [x] Add evaluation-only and greedy generation entry points
 - [x] Add a smoke-test mode with no network/dataset dependency
 - [x] Add Google Drive TinyStories text-cache support with download progress
+- [x] Add tokenizer-fingerprinted, persistent TinyStories token-ID caching
 - [x] Add a 20-30M-parameter default model using a functional tied output projection and shared value embeddings
 
 ## Implementation Order
@@ -72,3 +73,14 @@ This file tracks remaining NanoChat-inspired optimizations for
 %cd /content/Hybrid-Block-Diffusion/python
 !python Hybrid_Block_Diffusion_Optimized.py --smoke-test --num-steps 5 --batch-size 2 --seq-len 128 --log-every 1 --save-every 100
 ```
+
+## Colab CPU Token Cache
+
+With Drive mounted, run this once in a CPU runtime to persist token IDs:
+
+```python
+%cd /content/Hybrid-Block-Diffusion/python
+!python Hybrid_Block_Diffusion_Optimized.py --nanochat-dir "" --device cpu --max-samples 100000 --dataset-cache-dir /content/drive/MyDrive/HBD-LM-Dataset --save-dir /content/drive/MyDrive/HBD-LM-Dataset/hbd_21m_249m_tokens_batch40 --prepare-token-cache
+```
+
+Then switch to a GPU runtime and run the training command with the same tokenizer, sample limit, dataset cache, and save directory. The loader will reuse the matching token-ID cache; a tokenizer or source-data change creates a different cache or rebuilds it.
