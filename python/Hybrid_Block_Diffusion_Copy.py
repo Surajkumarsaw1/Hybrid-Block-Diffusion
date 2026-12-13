@@ -322,8 +322,6 @@ class OptimizedHybridCopulaLM(nn.Module):
             )
             for i in range(cfg.n_layers)
         ])
-        self.lm_head = NanoLinear(cfg.d_model, padded_voc, bias=False)
-        self.lm_head.weight = self.embed.weight
         self._vocab_size = vocab_size
         self.init_weights()
 
@@ -365,7 +363,7 @@ class OptimizedHybridCopulaLM(nn.Module):
             new_kvs.append(kv)
         if backout_source is not None:
             h = h - self.backout_lambda.to(h.dtype) * backout_source
-        logits = self.lm_head(rms_norm(h))
+        logits = F.linear(rms_norm(h), self.embed.weight)
         return logits[:, :, :self._vocab_size], new_kvs
 
 
