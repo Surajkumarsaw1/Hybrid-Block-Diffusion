@@ -657,7 +657,12 @@ class TokenizedLoader:
         except ImportError:
             raise RuntimeError("Install `datasets` or configure NanoChat parquet data")
 
-        ds = load_dataset("roneneldan/TinyStories", split="train", streaming=True)
+        ds = load_dataset(
+            "roneneldan/TinyStories",
+            split="train",
+            streaming=True,
+            token=os.environ.get("HF_TOKEN"),
+        )
         capacity = self.seq_len + 1
         doc_buffer = []
         row_buffer = torch.empty((self.batch_size, capacity), dtype=torch.long)
@@ -766,6 +771,30 @@ def tokenizer_vocab_size(tokenizer):
     if hasattr(tokenizer, "get_vocab_size"):
         return tokenizer.get_vocab_size()
     return 50257
+
+
+def setup_huggingface_auth():
+    """Load an HF token from environment or Colab userdata without exposing it."""
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        try:
+            from google.colab import userdata
+            token = userdata.get("HF_TOKEN")
+        except Exception:
+            token = None
+
+    if not token:
+        print("[HF] No HF token configured; using unauthenticated access")
+        return
+
+    os.environ["HF_TOKEN"] = token
+    os.environ["HUGGING_FACE_HUB_TOKEN"] = token
+    try:
+        from huggingface_hub import login
+        login(token=token, add_to_git_credential=False)
+        print("[HF] Authenticated from configured secret")
+    except Exception as exc:
+        print(f"[HF] Token configured but authentication setup failed: {exc}")
 
 
 def peak_bf16_flops(device):
@@ -930,6 +959,7 @@ def main():
     parser.add_argument("--core-every", type=int, default=-1)
     parser.add_argument("--core-max-per-task", type=int, default=-1)
     args = parser.parse_args()
+    setup_huggingface_auth()
 
     cfg = Config(
         epochs=args.epochs,
