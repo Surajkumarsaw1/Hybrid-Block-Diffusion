@@ -717,52 +717,71 @@ class TokenizedLoader:
             print(f"[DATA] Saved cache to {cache_path}", flush=True)
 
         capacity = self.seq_len + 1
-        doc_buffer = []
-        row_buffer = torch.empty((self.batch_size, capacity), dtype=torch.long)
         bos = self.tokenizer.get_bos_token_id()
+        pad_id = bos if bos is not None else 0
+        row = torch.full((capacity,), pad_id, dtype=torch.long)
+        row_pos = 0
+        batch_rows = []
+
+        def finish_row():
+            nonlocal row, row_pos, batch_rows
+            batch_rows.append(row)
+            row = torch.full((capacity,), pad_id, dtype=torch.long)
+            row_pos = 0
+            if len(batch_rows) == self.batch_size:
+                self.batch_index += 1
+                batch = torch.stack(batch_rows).to(self.device)
+                batch_rows = []
+                return batch, self.state_dict()
+            return None
+
         for i, text in enumerate(texts):
             if hasattr(self.tokenizer, "encode"):
                 try:
-                    ids = self.tokenizer.encode(text).ids
-                except AttributeError:
+                    encoded = self.tokenizer.encode(text)
+                    ids = encoded.ids if hasattr(encoded, "ids") else encoded
+                except TypeError:
                     ids = self.tokenizer.encode(text, prepend=bos)
             else:
                 ids = []
-            if bos is not None and not ids:
-                ids = [bos]
-            elif bos is not None and ids and ids[0] != bos:
+            ids = list(ids)
+            if bos is not None and (not ids or ids[0] != bos):
                 ids.insert(0, bos)
-            doc_buffer.append(ids)
+
+            while ids:
+                remaining = capacity - row_pos
+                if len(ids) > remaining and row_pos:
+                    row[row_pos:] = pad_id
+                    result = finish_row()
+                    if result is not None:
+                        yield result
+                    continue
+
+                take = min(len(ids), remaining)
+                row[row_pos:row_pos + take] = torch.tensor(ids[:take], dtype=torch.long)
+                row_pos += take
+                ids = ids[take:]
+                if row_pos == capacity:
+                    result = finish_row()
+                    if result is not None:
+                        yield result
+
             self.document_index += 1
+            if self.document_index % 1000 == 0:
+                print(
+                    f"[DATA] tokenized {self.document_index:,} stories",
+                    flush=True,
+                )
 
-            full_rows = 0
-            while len(doc_buffer) > 0 and full_rows < self.batch_size:
-                pos = 0
-                row = row_buffer[full_rows]
-                while pos < capacity:
-                    if not doc_buffer:
-                        row[pos:] = bos
-                        pos = capacity
-                        break
-                    remaining = capacity - pos
-                    fit = [j for j, doc in enumerate(doc_buffer) if len(doc) <= remaining]
-                    if fit:
-                        best = max(fit, key=lambda j: len(doc_buffer[j]))
-                        doc = doc_buffer.pop(best)
-                        take = len(doc)
-                    else:
-                        shortest = min(range(len(doc_buffer)), key=lambda j: len(doc_buffer[j]))
-                        doc = doc_buffer.pop(shortest)
-                        take = min(remaining, len(doc))
-                        doc = doc[:take]
-                    row[pos:pos + take] = torch.tensor(doc, dtype=torch.long)
-                    pos += take
-                full_rows += 1
-
-            if full_rows == self.batch_size:
-                self.batch_index += 1
-                batch = row_buffer.to(self.device)
-                yield batch, self.state_dict()
+        if row_pos:
+            result = finish_row()
+            if result is not None:
+                yield result
+        if batch_rows:
+            while len(batch_rows) < self.batch_size:
+                batch_rows.append(torch.full((capacity,), pad_id, dtype=torch.long))
+            self.batch_index += 1
+            yield torch.stack(batch_rows).to(self.device), self.state_dict()
 
 
 def get_tokenizer(cfg):
@@ -851,14 +870,16 @@ def setup_huggingface_auth():
 def setup_colab_dataset_cache(cfg):
     if cfg.dataset_cache_dir:
         cache_dir = cfg.dataset_cache_dir
+    elif os.path.isdir("/content/drive/MyDrive"):
+        cache_dir = "/content/drive/MyDrive/HBD-LM-Dataset"
     else:
         cache_dir = cfg.save_dir
-        try:
-            from google.colab import drive
-            drive.mount("/content/drive", force_remount=False)
-            cache_dir = "/content/drive/MyDrive/HBD-LM-Dataset"
-        except Exception as exc:
-            print(f"[DATA] Google Drive cache unavailable: {exc}")
+        if os.path.isdir("/content"):
+            print(
+                "[DATA] Drive is not mounted. Mount it in a notebook cell first "
+                "or pass --dataset-cache-dir.",
+                flush=True,
+            )
 
     os.makedirs(cache_dir, exist_ok=True)
     cfg.dataset_cache_dir = cache_dir
