@@ -1355,7 +1355,7 @@ def main():
 
         if ddp_rank == 0 and opt_step and opt_step % cfg.save_every == 0:
             path = os.path.join(cfg.save_dir, f"hbd_step_{opt_step}.pt")
-            atomic_torch_save({
+            checkpoint = {
                 "step": opt_step,
                 "model_state_dict": model.state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
@@ -1367,7 +1367,12 @@ def main():
                     "numpy": np.random.get_state(),
                     "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
                 },
-            }, path)
+            }
+            atomic_torch_save(checkpoint, path)
+            atomic_torch_save(
+                checkpoint,
+                os.path.join(cfg.save_dir, "hbd_optimized_latest.pt"),
+            )
             print(f"[SAVE] {path}")
 
     if ddp_rank == 0:
