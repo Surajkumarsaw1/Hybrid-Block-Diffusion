@@ -25,11 +25,11 @@ import torch.nn.functional as F
 
 @dataclass
 class Config:
-    d_model: int = 256
-    n_heads: int = 4
-    n_kv_heads: int = 2
-    n_layers: int = 4
-    d_ff: int = 512
+    d_model: int = 384
+    n_heads: int = 6
+    n_kv_heads: int = 3
+    n_layers: int = 6
+    d_ff: int = 1536
     seq_len: int = 256
     vocab_size: int = 16384
     dropout: float = 0.0
@@ -119,14 +119,17 @@ def rotary_embeddings(seq_len, head_dim, device, base=10000.0):
     freqs = torch.outer(positions, inv_freq)
     cos = torch.cos(freqs)
     sin = torch.sin(freqs)
-    cos = torch.repeat_interleave(cos, 2, dim=-1).to(dtype=torch.float16)
-    sin = torch.repeat_interleave(sin, 2, dim=-1).to(dtype=torch.float16)
+    cos = torch.repeat_interleave(cos, 2, dim=-1)
+    sin = torch.repeat_interleave(sin, 2, dim=-1)
     return cos, sin
 
 
 def apply_rotary(x, cos, sin):
-    cos = cos[:x.size(1)].view(1, x.size(1), 1, -1)
-    sin = sin[:x.size(1)].view(1, x.size(1), 1, -1)
+    # x is (batch, heads, seq, head_dim); cos/sin are (seq, head_dim).
+    # FIX: rotate by token position (dim 2), not by head index (dim 1).
+    t = x.size(2)
+    cos = cos[:t].view(1, 1, t, -1).to(x.dtype)
+    sin = sin[:t].view(1, 1, t, -1).to(x.dtype)
     x1 = x[..., ::2]
     x2 = x[..., 1::2]
     y1 = x1 * cos[..., ::2] - x2 * sin[..., 1::2]
@@ -143,8 +146,9 @@ def apply_sliding_window_mask(attn_mask, query_len, key_len, past_len, window_si
     else:
         row = torch.arange(query_len, device=device)[:, None]
     col = torch.arange(key_len, device=device)[None, :]
-    window_mask = (row - col) <= window_size
-    window_mask = window_mask & ((row - col) >= 0)
+    # Symmetric window so the same rule works for the causal (AR) mask and the
+    # bidirectional diffusion block; the base mask still enforces causality.
+    window_mask = (row - col).abs() <= window_size
     window_mask = window_mask.unsqueeze(0).unsqueeze(0)
     if attn_mask is None:
         return window_mask
@@ -243,29 +247,38 @@ class OptimizedAttention(nn.Module):
         q = rms_norm(q)
         k_rope = rms_norm(k_rope)
 
+        # FIX: apply the QK sharpening before both attention paths so flash
+        # and SDPA compute the same thing.
+        q = q * 1.2
+        k_rope = k_rope * 1.2
+
         if past_kv is None:
-            flash_out = try_flash_attention(q, k_rope, v, window_size, attn_mask)
+            flash_out = try_flash_attention(
+                q.to(v.dtype), k_rope.to(v.dtype), v, window_size, attn_mask
+            )
             if flash_out is not None:
-                flash_out = flash_out.view(b, t, -1)
+                flash_out = flash_out.reshape(b, t, -1)
                 return self.wo(flash_out), (k, v)
 
+        # FIX: keep the cached (k, v) un-repeated; use separate names for
+        # the expanded copies used only by SDPA.
+        k_att, v_att = k_rope, v
         if self.n_kv_heads != self.n_heads:
             repeat = self.n_heads // self.n_kv_heads
-            k_rope = k_rope.repeat_interleave(repeat, dim=1)
-            v = v.repeat_interleave(repeat, dim=1)
+            k_att = k_att.repeat_interleave(repeat, dim=1)
+            v_att = v_att.repeat_interleave(repeat, dim=1)
 
-        if attn_mask is not None and attn_mask.dim() == 2 and window_size >= 0:
+        if attn_mask is not None and attn_mask.dim() in (2, 3) and window_size >= 0:
+            # FIX: window now applies to the 3D diffusion mask too.
             attn_mask = apply_sliding_window_mask(
-                attn_mask, t, k_rope.size(2), past_len, window_size, x.device
+                attn_mask, t, k_att.size(2), past_len, window_size, x.device
             )
         elif attn_mask is not None and attn_mask.dim() == 2:
             attn_mask = attn_mask.unsqueeze(0).unsqueeze(0)
         elif attn_mask is not None and attn_mask.dim() == 3:
             attn_mask = attn_mask.unsqueeze(1)
 
-        q = q * 1.2
-        k_rope = k_rope * 1.2
-        out = F.scaled_dot_product_attention(q, k_rope, v, attn_mask=attn_mask)
+        out = F.scaled_dot_product_attention(q, k_att, v_att, attn_mask=attn_mask)
         out = out.transpose(1, 2).contiguous().view(b, t, -1)
         return self.wo(out), (k, v)
 
@@ -329,6 +342,12 @@ class OptimizedHybridCopulaLM(nn.Module):
     @torch.no_grad()
     def init_weights(self):
         self.apply(self._init)
+        # FIX: scalar parameters were never initialised after meta-device
+        # to_empty(), so they held garbage memory.
+        self.resid_lambdas.fill_(1.0)
+        self.x0_lambdas.fill_(0.0)
+        self.smear_lambda.fill_(0.0)
+        self.backout_lambda.fill_(0.2)
 
     def _init(self, module):
         if isinstance(module, nn.Linear):
@@ -336,10 +355,19 @@ class OptimizedHybridCopulaLM(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, std=0.02)
 
-    def forward(self, x, attn_mask, past_kvs=None):
+    def forward(self, x, attn_mask, past_kvs=None, prev_token=None):
         h = rms_norm(self.embed(x))
         value_embeddings = self.value_embed(x)
-        if h.size(1) > 1:
+        if prev_token is not None:
+            # Cached decoding: `x` is a chunk that continues a cached prefix, so
+            # every token (including the first) is smeared from its predecessor.
+            prev_h = rms_norm(self.embed(prev_token))
+            shifted = torch.cat([prev_h, h[:, :-1]], dim=1)
+            gate = self.smear_lambda.to(h.dtype) * torch.sigmoid(
+                self.smear_gate(h[..., :24])
+            )
+            h = h + gate * shifted
+        elif h.size(1) > 1:
             gate = self.smear_lambda.to(h.dtype) * torch.sigmoid(
                 self.smear_gate(h[:, 1:, :24])
             )
@@ -401,9 +429,13 @@ def make_causal_mask(seq_len, device):
 def make_tidar_mask(seq_len, prefix_len, device):
     mask = torch.full((seq_len, seq_len), float("-inf"), device=device)
     p = prefix_len
-    mask[:p, :p] = torch.tril(torch.zeros(p, p, device=device))
+    # FIX: torch.tril(torch.zeros(...)) is all zeros (fully visible); the prefix
+    # must be causal, so block the strict upper triangle explicitly.
+    mask[:p, :p] = torch.triu(
+        torch.full((p, p), float("-inf"), device=device), diagonal=1
+    )
     mask[p:, :p] = 0
-    mask[p:, p:] = torch.tril(torch.zeros(seq_len - p, seq_len - p, device=device))
+    mask[p:, p:] = 0  # bidirectional block, matching the training mask
     return mask
 
 
@@ -460,13 +492,14 @@ def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
         targets = batch[:, 1:]
         eval_mask = make_causal_mask(inputs.size(1), device)
         logits, _ = model(inputs, eval_mask)
+        # FIX: inputs/targets are already shifted by one; don't shift again.
         loss = F.cross_entropy(
-            logits[:, :-1].reshape(-1, logits.size(-1)).float(),
-            targets[:, 1:].reshape(-1),
+            logits.reshape(-1, logits.size(-1)).float(),
+            targets.reshape(-1),
             reduction="sum",
         )
         total_nats += loss.item()
-        total_tokens += targets[:, 1:].numel()
+        total_tokens += targets.numel()
         if total_tokens >= eval_tokens:
             break
     model.train()
@@ -538,7 +571,8 @@ def joint_loss(model, x0, kappa, causal_mask):
 class TokenizedLoader:
     def __init__(self, nanochat_dir, nanochat_repo, tokenizer, seq_len, batch_size, device,
                  max_samples, resume_state=None, rank=0, world_size=1,
-                 dataset_cache_dir=""):
+                 dataset_cache_dir="", split="train"):
+        self.split = split
         self.nanochat_dir = nanochat_dir
         self.nanochat_repo = nanochat_repo
         self.tokenizer = tokenizer
@@ -550,7 +584,7 @@ class TokenizedLoader:
         self.rank = rank
         self.world_size = world_size
         self.pq_idx = int(self.resume_state.get("pq_idx", 0))
-        self.rg_idx = int(self.resume_state.get("rg_idx", 0))
+        self.rg_idx = int(self.resume_state.get("rg_idx", rank))
         self.epoch = int(self.resume_state.get("epoch", 1))
         self.batch_index = int(self.resume_state.get("batch_index", 0))
         self.document_index = int(self.resume_state.get("document_index", 0))
@@ -582,85 +616,71 @@ class TokenizedLoader:
             "document_index": self.document_index,
         }
 
-    def _parquet_loader(self, list_parquet_files):
+    def _row_groups(self, paths):
+        """Endless stream of row groups (lists of texts), sharded by rank."""
         import pyarrow.parquet as pq
 
+        while True:
+            pq_idx = self.pq_idx
+            while pq_idx < len(paths):
+                pf = pq.ParquetFile(paths[pq_idx])
+                rg_idx = self.rg_idx if pq_idx == self.pq_idx else self.rank
+                while rg_idx < pf.num_row_groups:
+                    self.pq_idx = pq_idx
+                    self.rg_idx = rg_idx + self.world_size
+                    yield pf.read_row_group(rg_idx).column("text").to_pylist()
+                    rg_idx += self.world_size
+                pq_idx += 1
+                self.pq_idx = pq_idx
+                self.rg_idx = self.rank
+            self.epoch += 1
+            self.pq_idx = 0
+            self.rg_idx = self.rank
+
+    def _parquet_loader(self, list_parquet_files):
         paths = list_parquet_files()
-        train_paths = paths[:-1] if len(paths) > 1 else paths
-        if not train_paths:
+        if self.split == "val":
+            paths = paths[-1:]
+        else:
+            paths = paths[:-1] if len(paths) > 1 else paths
+        if not paths:
             raise RuntimeError("NanoChat base_data ClimbMix shards are missing")
 
         bos = self.tokenizer.get_bos_token_id()
         capacity = self.seq_len + 1
+        buffer_size = 1000
         doc_buffer = []
         row_buffer = torch.empty((self.batch_size, capacity), dtype=torch.long)
+        groups = self._row_groups(paths)
 
         while True:
-            pq_idx = self.pq_idx if self.epoch == int(self.resume_state.get("epoch", 1)) else 0
-            while pq_idx < len(train_paths):
-                pf = pq.ParquetFile(train_paths[pq_idx])
-                start_rg = self.rg_idx if pq_idx == self.pq_idx else self.rank
-                rg_idx = start_rg
-                self.rg_idx = rg_idx
-                self.pq_idx = pq_idx
-                while rg_idx < pf.num_row_groups:
-                    table = pf.read_row_group(rg_idx)
-                    documents = table.column("text").to_pylist()
-                    encoded = self.tokenizer.encode(documents, prepend=bos, num_threads=4)
-                    for ids in encoded:
-                        doc_buffer.append(ids)
-                        self.document_index += 1
-                        if self.max_samples and self.document_index >= self.max_samples:
-                            break
-
-                    if self.max_samples and self.document_index >= self.max_samples:
-                        break
-
-                    full_rows = 0
-                    while len(doc_buffer) > 0 and full_rows < self.batch_size:
-                        pos = 0
-                        row = row_buffer[full_rows]
-                        while pos < capacity:
-                            if not doc_buffer:
-                                row[pos:] = bos
-                                pos = capacity
-                                break
-                            remaining = capacity - pos
-                            fit = [i for i, doc in enumerate(doc_buffer)
-                                   if len(doc) <= remaining]
-                            if fit:
-                                best = max(fit, key=lambda i: len(doc_buffer[i]))
-                                doc = doc_buffer.pop(best)
-                                take = len(doc)
-                            else:
-                                shortest = min(range(len(doc_buffer)),
-                                               key=lambda i: len(doc_buffer[i]))
-                                doc = doc_buffer.pop(shortest)
-                                take = min(remaining, len(doc))
-                                doc = doc[:take]
-                            row[pos:pos + take] = torch.tensor(doc, dtype=torch.long)
-                            pos += take
-                        full_rows += 1
-
-                    if full_rows == self.batch_size:
-                        self.batch_index += 1
-                        batch = row_buffer.to(self.device)
-                        yield batch, self.state_dict()
-                        row_buffer.zero_()
-
-                    self.rg_idx = rg_idx + self.world_size
-                    rg_idx = self.rg_idx
-                    if self.max_samples and self.document_index >= self.max_samples:
-                        break
-                if self.max_samples and self.document_index >= self.max_samples:
-                    break
-                pq_idx += 1
-                self.rg_idx = self.rank
-                self.pq_idx = pq_idx
-            self.epoch += 1
-            self.pq_idx = 0
-            self.rg_idx = self.rank
-            self.resume_state = {}
+            for r in range(self.batch_size):
+                pos = 0
+                row = row_buffer[r]
+                while pos < capacity:
+                    # Keep a bounded pool of tokenized documents to pack from.
+                    while len(doc_buffer) < buffer_size:
+                        texts = next(groups)
+                        doc_buffer.extend(
+                            self.tokenizer.encode(texts, prepend=bos, num_threads=4)
+                        )
+                        self.document_index += len(texts)
+                    remaining = capacity - pos
+                    best, best_len = -1, 0
+                    for i, doc in enumerate(doc_buffer):
+                        n = len(doc)
+                        if n <= remaining and n > best_len:
+                            best, best_len = i, n
+                    if best >= 0:
+                        doc = doc_buffer.pop(best)
+                    else:
+                        shortest = min(range(len(doc_buffer)),
+                                       key=lambda i: len(doc_buffer[i]))
+                        doc = doc_buffer.pop(shortest)[:remaining]
+                    row[pos:pos + len(doc)] = torch.tensor(doc, dtype=torch.long)
+                    pos += len(doc)
+            self.batch_index += 1
+            yield row_buffer.to(self.device, copy=True), self.state_dict()
 
     def _tinystories_loader(self):
         cache_dir = self.dataset_cache_dir or "./hbd_25m_checkpoints"
@@ -690,7 +710,15 @@ class TokenizedLoader:
                 return batch, self.state_dict()
             return None
 
-        for i in range(offsets.numel() - 1):
+        n_docs = offsets.numel() - 1
+        n_val = max(1, n_docs // 100) if n_docs > 1 else 0
+        if self.split == "val":
+            doc_range = range(n_docs - n_val, n_docs)
+        else:
+            doc_range = range(0, n_docs - n_val)
+        for i in doc_range:
+            if i % self.world_size != self.rank:
+                continue
             start = int(offsets[i].item())
             end = int(offsets[i + 1].item())
             ids = token_ids[start:end].tolist()
@@ -730,6 +758,37 @@ class TokenizedLoader:
             yield torch.stack(batch_rows).to(self.device), self.state_dict()
 
 
+class HFTokenizerAdapter:
+    """Give a HuggingFace `tokenizers.Tokenizer` the NanoChat-style interface."""
+
+    def __init__(self, tok):
+        self.tok = tok
+        self.bos = tok.token_to_id("[BOS]")
+
+    def get_bos_token_id(self):
+        return self.bos
+
+    def get_vocab_size(self):
+        return self.tok.get_vocab_size()
+
+    def encode(self, text, prepend=None, num_threads=4):
+        if isinstance(text, list):
+            return [self._one(t, prepend) for t in text]
+        return self._one(text, prepend)
+
+    def _one(self, text, prepend=None):
+        ids = self.tok.encode(text, add_special_tokens=False).ids
+        if prepend is not None:
+            ids = [prepend] + ids
+        return ids
+
+    def decode(self, ids):
+        return self.tok.decode(ids)
+
+    def to_str(self):
+        return self.tok.to_str()
+
+
 def get_tokenizer(cfg):
     if cfg.nanochat_dir:
         nanochat_repo = cfg.nanochat_dir
@@ -744,11 +803,12 @@ def get_tokenizer(cfg):
     try:
         from tokenizers import Tokenizer
         import glob
-        candidates = glob.glob(os.path.join(cfg.save_dir, "*.json"))
+        # FIX: only pick real tokenizer files, never the TinyStories text cache.
+        candidates = sorted(glob.glob(os.path.join(cfg.save_dir, "bpe_*.json")))
         if candidates:
-            return Tokenizer.from_file(candidates[0]), None
-    except ImportError:
-        pass
+            return HFTokenizerAdapter(Tokenizer.from_file(candidates[0])), None
+    except Exception as exc:
+        print(f"[TOKENIZER] Local BPE tokenizer unavailable: {exc}")
 
     class TinyStoriesFallback:
         def __init__(self):
@@ -1044,31 +1104,31 @@ def peak_bf16_flops(device):
 
 
 def setup_mixed_optimizer(model, cfg, nanochat_repo=None):
-    """Use NanoChat's MuonAdamW when its package is available."""
+    """Use NanoChat's MuonAdamW when available, else a grouped AdamW."""
+    embedding_params = [model.embed.weight]
+    value_embedding_params = [model.value_embed.weight]
+    scalar_params = [model.resid_lambdas, model.x0_lambdas,
+                     model.smear_lambda, model.backout_lambda]
+    matrix_params = []
+    for block in model.blocks:
+        matrix_params.extend([
+            block.attn.wq.weight,
+            block.attn.wk.weight,
+            block.attn.wv.weight,
+            block.attn.wo.weight,
+            block.attn.ve_gate.weight,
+            block.fc1.weight,
+            block.fc2.weight,
+        ])
+    matrix_params.append(model.smear_gate.weight)
+
+    optimizer = None
     if nanochat_repo:
         if nanochat_repo not in sys.path:
             sys.path.insert(0, nanochat_repo)
         try:
             from nanochat.optim import MuonAdamW
 
-            embedding_params = [model.embed.weight]
-            value_embedding_params = [model.value_embed.weight]
-            scalar_params = (
-                [model.resid_lambdas, model.x0_lambdas,
-                 model.smear_lambda, model.backout_lambda]
-            )
-            matrix_params = []
-            for block in model.blocks:
-                matrix_params.extend([
-                    block.attn.wq.weight,
-                    block.attn.wk.weight,
-                    block.attn.wv.weight,
-                    block.attn.wo.weight,
-                    block.attn.ve_gate.weight,
-                    block.fc1.weight,
-                    block.fc2.weight,
-                ])
-            matrix_params.append(model.smear_gate.weight)
             groups = [
                 dict(kind="adamw", params=embedding_params, lr=cfg.lr * 0.3,
                      betas=(0.8, 0.95), eps=1e-10, weight_decay=0.001),
@@ -1085,20 +1145,28 @@ def setup_mixed_optimizer(model, cfg, nanochat_repo=None):
                     weight_decay=cfg.weight_decay,
                 ))
             optimizer = MuonAdamW(groups)
-            for group in optimizer.param_groups:
-                group["initial_lr"] = group["lr"]
             print("[OPT] Using NanoChat MuonAdamW")
-            return optimizer
         except Exception as exc:
             print(f"[OPT] Falling back to AdamW: {exc}")
+            optimizer = None
 
-    matrix_params = [p for n, p in model.named_parameters()
-                     if p.ndim == 2 and "embed" not in n]
-    embedding_params = [model.embed.weight]
-    return torch.optim.AdamW([
-        {"params": embedding_params, "lr": cfg.lr * 0.3, "weight_decay": 0.001},
-        {"params": matrix_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay},
-    ], fused=torch.cuda.is_available())
+    if optimizer is None:
+        # FIX: the fallback used to skip value_embed and the scalar lambdas,
+        # so they never trained. Every parameter is now in a group.
+        optimizer = torch.optim.AdamW([
+            {"params": embedding_params, "lr": cfg.lr * 0.3, "weight_decay": 0.001},
+            {"params": value_embedding_params, "lr": cfg.lr * 0.15, "weight_decay": 0.01},
+            {"params": scalar_params, "lr": cfg.lr * 0.5, "weight_decay": 0.0},
+            {"params": matrix_params, "lr": cfg.lr, "weight_decay": cfg.weight_decay},
+        ], fused=next(model.parameters()).is_cuda)
+        print("[OPT] Using grouped AdamW")
+
+    covered = {id(p) for g in optimizer.param_groups for p in g["params"]}
+    missing = [n for n, p in model.named_parameters() if id(p) not in covered]
+    assert not missing, f"Parameters missing from optimizer: {missing}"
+    for group in optimizer.param_groups:
+        group["initial_lr"] = group["lr"]
+    return optimizer
 
 
 def make_batch_loader(document_ids, seq_len, batch_size, device):
@@ -1136,9 +1204,12 @@ def greedy_generate(model, tokenizer, prompt, max_tokens, device):
         ids = encoded.ids if hasattr(encoded, "ids") else encoded
     except Exception:
         ids = []
+    ids = list(ids)
+    bos = getattr(tokenizer, "get_bos_token_id", lambda: None)()
+    if bos is not None and (not ids or ids[0] != bos):
+        ids.insert(0, bos)  # training data is BOS-aligned
     if not ids:
-        bos = getattr(tokenizer, "get_bos_token_id", lambda: 0)()
-        ids = [bos]
+        ids = [0]
     generated = torch.tensor([ids], dtype=torch.long, device=device)
 
     for _ in range(max_tokens):
@@ -1150,6 +1221,11 @@ def greedy_generate(model, tokenizer, prompt, max_tokens, device):
         return tokenizer.decode(generated[0].tolist())
     except Exception:
         return str(generated[0].tolist())
+
+
+def unwrap_model(model):
+    model = model.module if hasattr(model, "module") else model
+    return getattr(model, "_orig_mod", model)
 
 
 def atomic_torch_save(payload, path):
@@ -1168,9 +1244,9 @@ def main():
     parser.add_argument("--device", default="")
     parser.add_argument("--nanochat-dir", default=r"C:\Users\KIIT\Downloads\sg_indian models\model-research\nanochat")
     parser.add_argument("--save-dir", default="./hbd_25m_checkpoints")
-    parser.add_argument("--d-model", type=int, default=256)
-    parser.add_argument("--n-layers", type=int, default=4)
-    parser.add_argument("--d-ff", type=int, default=512)
+    parser.add_argument("--d-model", type=int, default=384)
+    parser.add_argument("--n-layers", type=int, default=6)
+    parser.add_argument("--d-ff", type=int, default=1536)
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--num-steps", type=int, default=1000)
@@ -1219,6 +1295,12 @@ def main():
         dataset_cache_dir=args.dataset_cache_dir,
     )
     cfg, device = auto_hardware(cfg)
+    if cfg.smoke_test:
+        # FIX: shrink the run *before* schedules are computed.
+        cfg.num_steps = min(cfg.num_steps, 5)
+        cfg.warmup_steps = 1
+        cfg.log_every = 1
+        cfg.grad_accum_steps = min(cfg.grad_accum_steps, 2)
     setup_colab_dataset_cache(cfg)
 
     if args.prepare_token_cache:
@@ -1258,12 +1340,11 @@ def main():
                     1,
                     math.ceil(cfg.total_batch_size / max(1, micro_tokens)),
                 )
-    if ddp_rank == 0:
-        torch.manual_seed(42)
-        random.seed(42)
-        np.random.seed(42)
-        if hasattr(torch, "use_deterministic_algorithms"):
-            torch.use_deterministic_algorithms(False)
+    torch.manual_seed(42 + ddp_rank)
+    random.seed(42 + ddp_rank)
+    np.random.seed(42 + ddp_rank)
+    if hasattr(torch, "use_deterministic_algorithms"):
+        torch.use_deterministic_algorithms(False)
 
     if cfg.smoke_test:
         class SmokeTokenizer:
@@ -1329,26 +1410,33 @@ def main():
     print(f"[DATA] device={device}, vocab={vocab_size}, seq_len={cfg.seq_len}")
 
     os.makedirs(cfg.save_dir, exist_ok=True)
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
     causal_mask = make_causal_mask(cfg.seq_len, device)
 
     global_step = 0
     dataloader_state = None
-    if cfg.resume:
+    # FIX: eval-only and generation previously ran on random weights unless
+    # --resume was also passed.
+    load_checkpoint = cfg.resume or args.eval_only or args.generate_tokens > 0
+    if load_checkpoint:
         resume_path = os.path.join(cfg.save_dir, "hbd_optimized_latest.pt")
         if os.path.isfile(resume_path):
             checkpoint = torch.load(resume_path, map_location=device, weights_only=False)
             state = checkpoint["model_state_dict"]
             normalized = {}
             for key, value in state.items():
-                key = key.removeprefix("_orig_mod.")
-                key = key.removeprefix("module.")
+                changed = True
+                while changed:  # strip stacked DDP / torch.compile prefixes
+                    changed = False
+                    for prefix in ("module.", "_orig_mod."):
+                        if key.startswith(prefix):
+                            key = key[len(prefix):]
+                            changed = True
                 normalized[key] = value
             state = normalized
             raw_model = model.module if hasattr(model, "module") else model
             raw_model = getattr(raw_model, "_orig_mod", raw_model)
             raw_model.load_state_dict(state)
-            if "optimizer_state_dict" in checkpoint:
+            if cfg.resume and "optimizer_state_dict" in checkpoint:
                 optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
             global_step = int(checkpoint.get("step", 0)) * cfg.grad_accum_steps
             dataloader_state = checkpoint.get("dataloader_state")
@@ -1363,6 +1451,8 @@ def main():
                     )
             if ddp_rank == 0:
                 print(f"[RESUME] Loaded step {global_step} from {resume_path}")
+        else:
+            print(f"[RESUME] No checkpoint at {resume_path}; using random init")
 
     loader = TokenizedLoader(
         cfg.nanochat_dir, nanochat_repo, tokenizer, cfg.seq_len,
@@ -1372,9 +1462,17 @@ def main():
         world_size=world_size,
         dataset_cache_dir=cfg.dataset_cache_dir,
     )
+    # FIX: evaluate on held-out data, not the training stream.
+    val_loader = TokenizedLoader(
+        cfg.nanochat_dir, nanochat_repo, tokenizer, cfg.seq_len,
+        cfg.batch_size, device, cfg.max_samples,
+        rank=0, world_size=1,
+        dataset_cache_dir=cfg.dataset_cache_dir,
+        split="val",
+    )
     if args.eval_only:
         bpb = evaluate_bpb(
-            model, iter(loader), causal_mask, device, cfg.eval_tokens
+            model, iter(val_loader), causal_mask, device, cfg.eval_tokens
         )
         if ddp_rank == 0:
             print(f"[EVAL] BPB={bpb:.4f}")
@@ -1405,8 +1503,6 @@ def main():
     batch_iterator = None if cfg.smoke_test else iter(loader)
     opt_step = global_step // cfg.grad_accum_steps
     last_log_global_step = global_step
-    if cfg.smoke_test:
-        cfg.num_steps = min(cfg.num_steps, 5)
     while opt_step < cfg.num_steps:
         if cfg.smoke_test:
             batch_with_inputs = torch.randint(
@@ -1436,47 +1532,35 @@ def main():
             loss, metrics = joint_loss(model, batch, kappa, causal_mask)
             loss = loss / cfg.grad_accum_steps
 
-        scaler.scale(loss).backward()
+        loss.backward()
         global_step += 1
 
         if global_step % cfg.grad_accum_steps != 0:
             continue
 
-        scaler.unscale_(optimizer)
-        grads_finite = True
-        for parameter in model.parameters():
-            if parameter.grad is not None and not torch.isfinite(parameter.grad).all():
-                grads_finite = False
-                break
-        if world_size > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
-            finite_tensor = torch.tensor(
-                1 if grads_finite else 0,
-                dtype=torch.int32,
-                device=device,
-            )
-            torch.distributed.all_reduce(
-                finite_tensor,
-                op=torch.distributed.ReduceOp.MIN,
-            )
-            grads_finite = bool(finite_tensor.item())
-        if not grads_finite:
+        # One clip call gives the total norm, which doubles as the
+        # non-finite check (a single sync, no per-parameter loop).
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if not torch.isfinite(grad_norm):
             if ddp_rank == 0:
                 print("[OPT] Skipping optimizer step because gradients are non-finite")
             optimizer.zero_grad(set_to_none=True)
+            opt_step = global_step // cfg.grad_accum_steps
             continue
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        lr = lr_schedule(
+        lr_mult = lr_schedule(
             global_step // cfg.grad_accum_steps,
             cfg.warmup_steps,
             cfg.warmdown_ratio,
             cfg.final_lr_frac,
             max(1, cfg.num_steps),
-            cfg.lr,
+            1.0,
         )
+        # FIX: scale each group's own base LR instead of overwriting all
+        # groups with one value (which erased the per-group multipliers).
         for group in optimizer.param_groups:
-            group["lr"] = lr
-        scaler.step(optimizer)
-        scaler.update()
+            base_lr = group.setdefault("initial_lr", group["lr"])
+            group["lr"] = base_lr * lr_mult
+        optimizer.step()
         optimizer.zero_grad(set_to_none=True)
 
         opt_step = global_step // cfg.grad_accum_steps
@@ -1488,9 +1572,9 @@ def main():
             )
             if ddp_rank == 0:
                 param_count = sum(p.numel() for p in model.parameters())
-                flops_per_second = 6 * param_count * throughput
+                flops_per_second = 12 * param_count * throughput  # AR + diffusion passes
                 peak = peak_bf16_flops(device)
-                mfu = 0.0 if peak == float("inf") else 100 * flops_per_second / (peak * world_size)
+                mfu = 0.0 if peak == float("inf") else 100 * flops_per_second / peak
                 print(
                     f"[step={opt_step}] "
                     f"loss={metrics['loss']:.3f} ar={metrics['loss_ar']:.3f} "
@@ -1521,7 +1605,7 @@ def main():
             path = os.path.join(cfg.save_dir, f"hbd_step_{opt_step}.pt")
             checkpoint = {
                 "step": opt_step,
-                "model_state_dict": model.state_dict(),
+                "model_state_dict": unwrap_model(model).state_dict(),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "config": cfg.__dict__,
                 "dataloader_state": dataloader_state,
@@ -1543,7 +1627,7 @@ def main():
         final_path = os.path.join(cfg.save_dir, "hbd_optimized_latest.pt")
         atomic_torch_save({
             "step": opt_step if "opt_step" in locals() else 0,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": unwrap_model(model).state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
             "config": cfg.__dict__,
             "dataloader_state": dataloader_state,
@@ -1568,7 +1652,7 @@ def main():
             )
         else:
             bpb = evaluate_bpb(
-                model, iter(loader), causal_mask, device, cfg.eval_tokens
+                model, iter(val_loader), causal_mask, device, cfg.eval_tokens
             )
         print(f"[METRIC] BPB={bpb:.4f}")
         print(f"[DONE] Saved {final_path}")
