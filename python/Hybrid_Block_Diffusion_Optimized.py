@@ -73,6 +73,7 @@ class Config:
     ar_warmup_frac: float = 0.35   # leading fraction of steps trained AR-only (diffusion pass skipped)
     diff_avg: str = "global"       # "global": divide by all region tokens | "per-sample": by masked count
     t_sampling: str = "stratified" # "stratified" (one t per stratum of the batch) | "uniform"
+    mask_pad: bool = True          # exclude BOS padding from the AR and diffusion losses
 
 
 def rms_norm(x):
@@ -460,11 +461,20 @@ def corrupt(x0, t, mask_id, alpha_fn):
     return torch.where(keep, x0, torch.full_like(x0, mask_id))
 
 
-def ar_loss(logits, targets, pad_id=None):
-    """Next-token cross-entropy. The training loss is unchanged (mean over all
-    positions). When `pad_id` is given, extra metrics exclude padding: the
-    loader pads rows with BOS, so a position whose input AND target are both
-    BOS is padding, which is trivially easy to predict."""
+def pad_token_mask(x, pad_id):
+    """True at padding tokens. The loader pads rows with BOS, so a BOS that directly
+    follows another BOS is padding (trivial to predict, no signal). The first BOS after
+    a story is the real end-of-story target and a BOS at a story start is real context,
+    so neither is marked."""
+    is_pad_id = x == pad_id
+    follows_pad = torch.zeros_like(is_pad_id)
+    follows_pad[:, 1:] = is_pad_id[:, :-1]
+    return is_pad_id & follows_pad
+
+
+def ar_loss(logits, targets, pad_id=None, mask_pad=False):
+    """Next-token cross-entropy. With mask_pad=True padding positions are excluded
+    from the loss (and from `ar_acc`); the *_np metrics never include padding."""
     shifted_logits = logits[:, :-1]
     shifted_targets = targets[:, 1:]
     ce = F.cross_entropy(
@@ -472,17 +482,20 @@ def ar_loss(logits, targets, pad_id=None):
         shifted_targets.reshape(-1),
         reduction="none",
     )
-    loss = ce.mean()
+    have_pad = pad_id is not None
+    if have_pad:
+        real = (~pad_token_mask(targets, pad_id)[:, 1:]).reshape(-1).float()
+        n_real = real.sum().clamp(min=1.0)
+    exclude = have_pad and mask_pad
+    loss = (ce * real).sum() / n_real if exclude else ce.mean()
     with torch.no_grad():
-        correct = (shifted_logits.argmax(-1) == shifted_targets).reshape(-1)
-        metrics = {"ar_acc": correct.float().mean().item()}
-        if pad_id is not None:
-            pad = ((targets[:, :-1] == pad_id) & (shifted_targets == pad_id)).reshape(-1)
-            real = (~pad).float()
-            n_real = real.sum().clamp(min=1.0)
+        correct = (shifted_logits.argmax(-1) == shifted_targets).reshape(-1).float()
+        acc = (correct * real).sum() / n_real if exclude else correct.mean()
+        metrics = {"ar_acc": acc.item()}
+        if have_pad:
             metrics["ar_np"] = ((ce.detach() * real).sum() / n_real).item()
-            metrics["acc_np"] = ((correct.float() * real).sum() / n_real).item()
-            metrics["pad_frac"] = pad.float().mean().item()
+            metrics["acc_np"] = ((correct * real).sum() / n_real).item()
+            metrics["pad_frac"] = 1.0 - (real.sum() / real.numel()).item()
     return loss, metrics
 
 
@@ -597,7 +610,7 @@ def masked_diffusion_loss(logits, x0, x_t, t, mask_id, region, avg="global"):
 
 
 def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.3,
-               diff_avg="global", t_sampling="stratified", diffusion=True):
+               diff_avg="global", t_sampling="stratified", diffusion=True, mask_pad=False):
     """AR loss + block-diffusion loss.
 
     mix="paper": loss = ar + alpha * diff   (alpha fixed, as in the paper)
@@ -606,7 +619,7 @@ def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.
     """
     b, length = x0.shape
     ar_logits, _ = model(x0, causal_mask)
-    l_ar, metrics = ar_loss(ar_logits, x0, pad_id)
+    l_ar, metrics = ar_loss(ar_logits, x0, pad_id, mask_pad)
     if not diffusion:
         metrics.update({
             "loss_ar": l_ar.item(), "loss_diff": 0.0, "loss": l_ar.item(),
@@ -642,6 +655,8 @@ def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.
 
     diff_logits, _ = model(x_t, tidar)
     region = ~prefix
+    if mask_pad and pad_id is not None:
+        region = region & ~pad_token_mask(x0, pad_id)  # padding is neither noised-for-loss nor counted
     l_diff, (diff_ce, mask_frac) = masked_diffusion_loss(
         diff_logits, x0, x_t, t, model.mask_id, region, diff_avg
     )
@@ -818,9 +833,18 @@ class TokenizedLoader:
             int(offsets[doc_range.stop].item() - offsets[doc_range.start].item())
             if len(doc_range) else 0
         )
-        for i in doc_range:
-            if i % self.world_size != self.rank:
-                continue
+        # This rank's documents, in order. `document_index` counts how many of them have
+        # been packed, so a resumed run continues where it stopped and a finished pass
+        # rolls over into a new epoch (a partly packed row at the resume point is dropped).
+        rank_range = range(
+            doc_range.start + ((self.rank - doc_range.start) % self.world_size),
+            doc_range.stop,
+            self.world_size,
+        )
+        if self.document_index >= len(rank_range):
+            self.document_index = 0
+            self.epoch += 1
+        for i in rank_range[self.document_index:]:
             start = int(offsets[i].item())
             end = int(offsets[i + 1].item())
             ids = token_ids[start:end].tolist()
@@ -1208,6 +1232,13 @@ def collect_val_batches(val_loader, min_tokens):
     return batches
 
 
+def headline_bpb(res, mask_pad):
+    """(value, note) for the single BPB number: padding excluded when it is masked from the loss."""
+    if mask_pad and "bits_per_token_nopad" in res:
+        return res["bits_per_token_nopad"], "bits per token, padding excluded"
+    return res["bits_per_token"], "bits per token, not per byte"
+
+
 def format_validation(res):
     line = (
         f"loss={res['loss']:.3f} ppl={math.exp(min(res['loss'], 50)):.2f} "
@@ -1515,6 +1546,8 @@ def main():
     parser.add_argument("--ar-warmup-frac", type=float, default=0.35,
                         help="Leading fraction of steps trained AR-only; the diffusion pass is skipped (faster)")
     parser.add_argument("--diff-avg", choices=["global", "per-sample"], default="global")
+    parser.add_argument("--mask-pad", action=argparse.BooleanOptionalAction, default=True,
+                        help="Exclude BOS padding positions from the loss (use --no-mask-pad for the old behaviour)")
     parser.add_argument("--t-sampling", choices=["stratified", "uniform"], default="stratified")
     parser.add_argument("--speculative-k", type=int, default=0,
                         help="With --generate-tokens: greedy self-speculation, drafting k tokens per cycle")
@@ -1559,6 +1592,7 @@ def main():
         ar_warmup_frac=args.ar_warmup_frac,
         diff_avg=args.diff_avg,
         t_sampling=args.t_sampling,
+        mask_pad=args.mask_pad,
     )
     cfg, device = auto_hardware(cfg)
     if cfg.smoke_test:
@@ -1753,9 +1787,9 @@ def main():
 
     if args.eval_only:
         res = validation_report(model)
-        bpb = res["bits_per_token"]
+        bpb, bpb_note = headline_bpb(res, cfg.mask_pad)
         if ddp_rank == 0:
-            print(f"[EVAL] BPB={bpb:.4f}  (bits per token, not per byte)")
+            print(f"[EVAL] BPB={bpb:.4f}  ({bpb_note})")
             print(f"[EVAL] {format_validation(res)}")
             run_nanochat_core(
                 model,
@@ -1827,7 +1861,7 @@ def main():
         print(
             f"[CONFIG] loss: {mix_text} | diffusion pass off for the first "
             f"{ar_warmup_steps} steps (AR-only stage) | diff avg={cfg.diff_avg} "
-            f"t={cfg.t_sampling}"
+            f"t={cfg.t_sampling} | padding {'masked' if cfg.mask_pad else 'in loss'}"
         )
         print(
             f"[CONFIG] precision={precision_label} compile={cfg.compile_model} | "
@@ -1837,6 +1871,7 @@ def main():
         )
 
     model.train()
+    resume_doc_index = getattr(loader, "document_index", 0)
     batch_iterator = None if cfg.smoke_test else iter(loader)
     opt_step = start_opt_step
     last_log_global_step = global_step
@@ -1861,6 +1896,9 @@ def main():
                 (cfg.batch_size, cfg.seq_len + 1),
                 device=device,
             )
+            if pad_id is not None:
+                # exercise the padding path: right-pad the last fifth of every row with BOS
+                batch_with_inputs[:, -(cfg.seq_len // 5):] = pad_id
         else:
             try:
                 batch_with_inputs, dataloader_state = next(batch_iterator)
@@ -1878,8 +1916,8 @@ def main():
                     )
                     if start_opt_step > 0:
                         print(
-                            "[CONFIG] note: this data loader does not restore its position, "
-                            "so a resumed launch re-reads the data from the first story"
+                            f"[CONFIG] data: loader position restored, continuing at "
+                            f"story {resume_doc_index:,} of this rank's share"
                         )
 
         batch = batch_with_inputs[:, :-1]
@@ -1898,6 +1936,7 @@ def main():
                 mix=cfg.loss_mix, alpha=cfg.alpha, diff_avg=cfg.diff_avg,
                 t_sampling=cfg.t_sampling,
                 diffusion=(global_step // cfg.grad_accum_steps) >= ar_warmup_steps,
+                mask_pad=cfg.mask_pad,
             )
             loss = loss / cfg.grad_accum_steps
 
@@ -1975,10 +2014,13 @@ def main():
                     f"diff={diff_text} acc={avg['ar_acc']:.2%}"
                 )
                 if "ar_np" in avg:
-                    line1 += (
-                        f" | ar_np={avg['ar_np']:.3f} acc_np={avg['acc_np']:.2%} "
-                        f"pad={avg['pad_frac']:.1%}"
-                    )
+                    if cfg.mask_pad:
+                        line1 += f" | pad={avg['pad_frac']:.1%} (masked from loss)"
+                    else:
+                        line1 += (
+                            f" | ar_np={avg['ar_np']:.3f} acc_np={avg['acc_np']:.2%} "
+                            f"pad={avg['pad_frac']:.1%}"
+                        )
                 if diff_active:
                     line1 += f" | diff_ce={avg['diff_ce']:.3f} mask={avg['mask_frac']:.1%}"
                 if diff_active:
@@ -2108,8 +2150,8 @@ def main():
             )
         else:
             res = validation_report(model)
-        bpb = res["bits_per_token"]
-        print(f"[METRIC] BPB={bpb:.4f}  (bits per token, not per byte)")
+        bpb, bpb_note = headline_bpb(res, cfg.mask_pad)
+        print(f"[METRIC] BPB={bpb:.4f}  ({bpb_note})")
         print(f"[METRIC] {format_validation(res)}")
         print(f"[DONE] Saved {final_path}")
 
