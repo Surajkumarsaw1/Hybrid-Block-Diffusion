@@ -33,7 +33,7 @@ class Config:
     seq_len: int = 256
     vocab_size: int = 16384
     dropout: float = 0.0
-    block_size: int = 4
+    block_size: int = 8            # diffusion block length; match the speculative k you plan to use
     diff_steps: int = 30
     temperature: float = 0.7
     top_p: float = 0.9
@@ -74,6 +74,10 @@ class Config:
     diff_avg: str = "global"       # "global": divide by all region tokens | "per-sample": by masked count
     t_sampling: str = "stratified" # "stratified" (one t per stratum of the batch) | "uniform"
     mask_pad: bool = True          # exclude BOS padding from the AR and diffusion losses
+    diff_mode: str = "block"       # "block": paper-style dual-stream block-wise | "span": legacy single span
+    diff_ramp_steps: int = 100     # linearly ramp the diffusion weight 0 -> alpha over N optimizer steps
+    val_draft_k: int = 8           # draft width for the acceptance validation
+    val_draft_rows: int = 128      # validation rows used for the acceptance metric
 
 
 def rms_norm(x):
@@ -149,15 +153,21 @@ def apply_rotary(x, cos, sin):
     return torch.stack((y1, y2), dim=-1).flatten(-2)
 
 
-def apply_sliding_window_mask(attn_mask, query_len, key_len, past_len, window_size, device):
+def apply_sliding_window_mask(attn_mask, query_len, key_len, past_len, window_size, device,
+                              pos_ids=None):
     if window_size < 0:
         return attn_mask
 
-    if past_len:
-        row = past_len + torch.arange(query_len, device=device)[:, None]
+    if pos_ids is not None:
+        # Dual-stream layout: both streams share positions 0..L-1.
+        row = pos_ids[:, None]
+        col = pos_ids[None, :]
     else:
-        row = torch.arange(query_len, device=device)[:, None]
-    col = torch.arange(key_len, device=device)[None, :]
+        if past_len:
+            row = past_len + torch.arange(query_len, device=device)[:, None]
+        else:
+            row = torch.arange(query_len, device=device)[:, None]
+        col = torch.arange(key_len, device=device)[None, :]
     # Symmetric window so the same rule works for the causal (AR) mask and the
     # bidirectional diffusion block; the base mask still enforces causality.
     window_mask = (row - col).abs() <= window_size
@@ -176,7 +186,10 @@ def apply_sliding_window_mask(attn_mask, query_len, key_len, past_len, window_si
 
 def try_flash_attention(q, k, v, window_size, attn_mask):
     """Use NanoChat's FA3 interface when available; callers otherwise use SDPA."""
-    if attn_mask is not None and attn_mask.dim() != 2:
+    # FlashAttention here is hard-wired causal, so it may only replace a plain causal
+    # mask. Any other 2D mask (the bidirectional draft mask, the dual-stream block mask)
+    # must go through SDPA with the explicit mask.
+    if attn_mask is not None and not getattr(attn_mask, "is_plain_causal", False):
         return None
     if not torch.cuda.is_available():
         return None
@@ -218,7 +231,7 @@ class OptimizedAttention(nn.Module):
             assert n_heads % n_kv_heads == 0
 
     def forward(self, x, attn_mask, past_kv=None, window_size=-1,
-                value_embeddings=None):
+                value_embeddings=None, pos_ids=None):
         b, t, _ = x.shape
         q = self.wq(x).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.wk(x).view(b, t, self.n_kv_heads, self.head_dim).transpose(1, 2)
@@ -242,8 +255,13 @@ class OptimizedAttention(nn.Module):
         else:
             past_len = 0
         cos, sin = rotary_embeddings(past_len + t, self.head_dim, x.device)
-        cos = cos[past_len:past_len + t]
-        sin = sin[past_len:past_len + t]
+        if pos_ids is not None:
+            assert past_kv is None, "pos_ids is only used for full (uncached) forward passes"
+            cos = cos[pos_ids]
+            sin = sin[pos_ids]
+        else:
+            cos = cos[past_len:past_len + t]
+            sin = sin[past_len:past_len + t]
         q = apply_rotary(q, cos, sin)
         k_rope = k
         if past_kv is not None:
@@ -283,7 +301,7 @@ class OptimizedAttention(nn.Module):
         if attn_mask is not None and attn_mask.dim() in (2, 3) and window_size >= 0:
             # FIX: window now applies to the 3D diffusion mask too.
             attn_mask = apply_sliding_window_mask(
-                attn_mask, t, k_att.size(2), past_len, window_size, x.device
+                attn_mask, t, k_att.size(2), past_len, window_size, x.device, pos_ids
             )
         elif attn_mask is not None and attn_mask.dim() == 2:
             attn_mask = attn_mask.unsqueeze(0).unsqueeze(0)
@@ -305,11 +323,12 @@ class OptimizedBlock(nn.Module):
         self.fc2 = NanoLinear(d_ff, d_model, bias=False)
         self.window_size = window_size
 
-    def forward(self, x, attn_mask, past_kv=None, value_embeddings=None):
+    def forward(self, x, attn_mask, past_kv=None, value_embeddings=None, pos_ids=None):
         a, new_kv = self.attn(
             rms_norm(x), attn_mask, past_kv,
             window_size=self.window_size,
             value_embeddings=value_embeddings,
+            pos_ids=pos_ids,
         )
         x = x + a
         ff = self.fc1(rms_norm(x))
@@ -367,10 +386,26 @@ class OptimizedHybridCopulaLM(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, std=0.02)
 
-    def forward(self, x, attn_mask, past_kvs=None, prev_token=None):
+    def forward(self, x, attn_mask, past_kvs=None, prev_token=None, pos_ids=None, dual=None):
+        """`dual=(L, block_size)` marks x as [noisy stream | clean stream], each L long:
+        the token smear is applied per stream (the first token of a noisy block is
+        smeared from the previous *clean* token, which is what drafting sees) and
+        `pos_ids` should give both streams positions 0..L-1."""
         h = rms_norm(self.embed(x))
         value_embeddings = self.value_embed(x)
-        if prev_token is not None:
+        if dual is not None:
+            length, block_size = dual
+            hn, hc = h[:, :length], h[:, length:]
+            zero = torch.zeros_like(hn[:, :1])
+            shift_c = torch.cat([zero, hc[:, :-1]], dim=1)
+            shift_n = torch.cat([zero, hn[:, :-1]], dim=1)
+            starts = (torch.arange(length, device=h.device) % block_size == 0)[None, :, None]
+            shift_n = torch.where(starts, shift_c, shift_n)
+            lam = self.smear_lambda.to(h.dtype)
+            hn = hn + lam * torch.sigmoid(self.smear_gate(hn[..., :24])) * shift_n
+            hc = hc + lam * torch.sigmoid(self.smear_gate(hc[..., :24])) * shift_c
+            h = torch.cat([hn, hc], dim=1)
+        elif prev_token is not None:
             # Cached decoding: `x` is a chunk that continues a cached prefix, so
             # every token (including the first) is smeared from its predecessor.
             prev_h = rms_norm(self.embed(prev_token))
@@ -397,7 +432,7 @@ class OptimizedHybridCopulaLM(nn.Module):
                 + initial_h * self.x0_lambdas[i].to(h.dtype)
             )
             h, kv = block(
-                h, attn_mask, past_kv, value_embeddings=value_embeddings
+                h, attn_mask, past_kv, value_embeddings=value_embeddings, pos_ids=pos_ids
             )
             if i == self.n_layers // 2 - 1:
                 backout_source = h
@@ -435,7 +470,36 @@ class NanoChatEvaluationAdapter(nn.Module):
 
 
 def make_causal_mask(seq_len, device):
-    return torch.triu(torch.full((seq_len, seq_len), float("-inf"), device=device), diagonal=1)
+    mask = torch.triu(torch.full((seq_len, seq_len), float("-inf"), device=device), diagonal=1)
+    mask.is_plain_causal = True  # lets the FlashAttention path recognise it
+    return mask
+
+
+_BLOCK_MASK_CACHE = {}
+
+
+def make_block_diffusion_mask(length, block_size, device):
+    """Attention mask for the dual-stream layout [noisy (L) | clean (L)] (paper Fig. 3).
+
+    noisy -> noisy : bidirectional inside its own block only
+    noisy -> clean : every clean token of the *earlier* blocks (clean-prefix conditioning)
+    clean -> clean : strictly causal, so the AR loss can share the forward pass
+    clean -> noisy : never
+    The mask is identical for every sample, so one 2D mask is built and cached.
+    """
+    key = (length, block_size, str(device))
+    cached = _BLOCK_MASK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    idx = torch.arange(length, device=device)
+    blk = idx // block_size
+    allow = torch.zeros(2 * length, 2 * length, dtype=torch.bool, device=device)
+    allow[:length, :length] = blk[:, None] == blk[None, :]
+    allow[:length, length:] = blk[:, None] > blk[None, :]
+    allow[length:, length:] = idx[:, None] >= idx[None, :]
+    mask = torch.zeros(2 * length, 2 * length, device=device).masked_fill(~allow, float("-inf"))
+    _BLOCK_MASK_CACHE[key] = mask
+    return mask
 
 
 def make_tidar_mask(seq_len, prefix_len, device):
@@ -570,16 +634,21 @@ def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
 
 
 def diffusion_time_weight(t):
-    """|alpha'(t)| / (1 - alpha(t)) for the cosine schedule, per sample."""
-    eps = 1e-5
-    alpha_t = alpha_cosine(t)
-    alpha_next = alpha_cosine((t + eps).clamp(max=1))
-    alpha_prime = (alpha_next - alpha_t) / eps
-    return alpha_prime.abs() / (1 - alpha_t).clamp(min=1e-6)
+    """Exact MDLM weight |alpha'(t)| / (1 - alpha(t)) for alpha = cos^2(pi t / 2).
+
+    alpha'(t) = -pi sin(pi t/2) cos(pi t/2) and 1 - alpha = sin^2(pi t/2), so the weight
+    is pi * cot(pi t / 2). (The former float32 finite difference with eps=1e-5 was off
+    by up to ~5%.) Times the masked fraction sin^2 it is (pi/2) sin(pi t) <= pi/2.
+    """
+    t = t.float().clamp(1e-4, 1.0 - 1e-4)
+    return math.pi / torch.tan(0.5 * math.pi * t)
 
 
 def masked_diffusion_loss(logits, x0, x_t, t, mask_id, region, avg="global"):
     """Time-weighted masked-token cross-entropy, vectorised over the batch.
+
+    `t` is either one noise level per sample, shape [b], or one per token, shape [b, L]
+    (block-wise training gives every block its own level).
 
     avg="global":     sum of weighted losses / number of tokens in the diffusion
                       region of the whole batch (paper Eq. 5). The per-token weight
@@ -587,17 +656,19 @@ def masked_diffusion_loss(logits, x0, x_t, t, mask_id, region, avg="global"):
                       small-t samples cannot dominate the batch.
     avg="per-sample": each sample is divided by its own masked count, then the
                       samples are averaged (paper Eq. 4, the noisier choice).
-    Returns (loss, (unweighted masked CE, masked fraction of the region)).
+    Returns (loss, (unweighted masked CE, masked fraction of the region, masked accuracy)).
     """
     b = x0.size(0)
     masked = (x_t == mask_id) & region
     region_tokens = region.float().sum().clamp(min=1.0)
     n_masked = masked.sum()
     if n_masked.item() == 0:
-        return logits.sum() * 0.0, (0.0, 0.0)
-    ce = F.cross_entropy(logits[masked].float(), x0[masked], reduction="none")
+        return logits.sum() * 0.0, (0.0, 0.0, 0.0)
+    masked_logits = logits[masked].float()
+    ce = F.cross_entropy(masked_logits, x0[masked], reduction="none")
     sample_idx = torch.arange(b, device=x0.device)[:, None].expand_as(masked)[masked]
-    weighted = ce * diffusion_time_weight(t)[sample_idx]
+    weights = diffusion_time_weight(t)
+    weighted = ce * (weights[sample_idx] if t.dim() == 1 else weights[masked])
     if avg == "global":
         loss = weighted.sum() / region_tokens
     else:
@@ -606,24 +677,109 @@ def masked_diffusion_loss(logits, x0, x_t, t, mask_id, region, avg="global"):
             0, sample_idx, torch.ones_like(weighted)
         )
         loss = (total / count.clamp(min=1.0)).sum() / b
-    return loss, (ce.detach().mean().item(), n_masked.item() / region_tokens.item())
+    with torch.no_grad():
+        acc = (masked_logits.argmax(-1) == x0[masked]).float().mean().item()
+    return loss, (ce.detach().mean().item(), n_masked.item() / region_tokens.item(), acc)
+
+
+# ---------------- block-wise (paper-style) noising ----------------
+def sample_block_noise(batch, length, block_size, device, t_sampling="stratified", generator=None):
+    """One noise level t in [0.05, 0.95] per block, shape [batch, n_blocks].
+    "stratified" places one draw in each equal-probability stratum across ALL blocks of
+    the batch (same marginal as uniform, much lower variance), then shuffles."""
+    n_blocks = -(-length // block_size)
+    n = batch * n_blocks
+    if t_sampling == "stratified":
+        u = (torch.arange(n, device=device) + torch.rand(n, device=device, generator=generator)) / n
+        u = u[torch.randperm(n, device=device, generator=generator)]
+    else:
+        u = torch.rand(n, device=device, generator=generator)
+    return (0.05 + 0.9 * u).view(batch, n_blocks)
+
+
+def corrupt_blocks(x0, t_blocks, block_size, mask_id, generator=None):
+    """Mask each token independently with probability 1 - alpha(t_block).
+    Returns (x_t, per-token t)."""
+    b, length = x0.shape
+    t_tok = t_blocks.repeat_interleave(block_size, dim=1)[:, :length]
+    p_mask = 1.0 - alpha_cosine(t_tok)
+    masked = torch.rand(x0.shape, device=x0.device, generator=generator) < p_mask
+    return torch.where(masked, torch.full_like(x0, mask_id), x0), t_tok
+
+
+def block_noisy_inputs(x0, mask_id, block_size, pad_id=None, mask_pad=False,
+                       t_sampling="stratified", generator=None):
+    """Noisy copy of x0 for block-wise training. Position 0 (the story-start BOS) is
+    never masked and never scored, and padding is left clean and never scored.
+    Returns (x_t, per-token t, loss region)."""
+    b, length = x0.shape
+    t_blocks = sample_block_noise(b, length, block_size, x0.device, t_sampling, generator)
+    x_t, t_tok = corrupt_blocks(x0, t_blocks, block_size, mask_id, generator)
+    region = torch.ones_like(x0, dtype=torch.bool)
+    region[:, 0] = False
+    x_t[:, 0] = x0[:, 0]
+    if pad_id is not None:
+        pad = pad_token_mask(x0, pad_id)
+        x_t = torch.where(pad, x0, x_t)
+        if mask_pad:
+            region = region & ~pad
+    return x_t, t_tok, region
+
+
+def block_dual_forward(model, x0, x_t, block_size):
+    """One forward over [noisy | clean]. Returns (diffusion logits, AR logits)."""
+    length = x0.size(1)
+    device = x0.device
+    pos = torch.arange(length, device=device)
+    logits, _ = model(
+        torch.cat((x_t, x0), dim=1),
+        make_block_diffusion_mask(length, block_size, device),
+        pos_ids=torch.cat((pos, pos)),
+        dual=(length, block_size),
+    )
+    return logits[:, :length], logits[:, length:]
 
 
 def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.3,
-               diff_avg="global", t_sampling="stratified", diffusion=True, mask_pad=False):
-    """AR loss + block-diffusion loss.
+               diff_avg="global", t_sampling="stratified", diffusion=True, mask_pad=False,
+               diff_mode="block", block_size=8, diff_scale=1.0):
+    """AR loss + diffusion loss.
 
     mix="paper": loss = ar + alpha * diff   (alpha fixed, as in the paper)
     mix="kappa": loss = kappa * diff + (1 - kappa) * ar   (original schedule)
     diffusion=False skips the diffusion forward pass entirely (AR-only stage).
+    diff_scale in [0, 1] multiplies the diffusion weight (used for the ramp).
+    diff_mode="block" (default): paper-style. Every block of the row gets its own noise
+        level; one forward over [noisy | clean] gives the diffusion loss on the noisy
+        stream and the AR loss on the strictly causal clean stream.
+    diff_mode="span": legacy. One random prefix, one noise level, the whole suffix noised.
     """
     b, length = x0.shape
+    if diffusion and diff_mode == "block":
+        x_t, t_tok, region = block_noisy_inputs(
+            x0, model.mask_id, block_size, pad_id, mask_pad, t_sampling
+        )
+        diff_logits, ar_logits = block_dual_forward(model, x0, x_t, block_size)
+        l_ar, metrics = ar_loss(ar_logits, x0, pad_id, mask_pad)
+        l_diff, (diff_ce, mask_frac, diff_acc) = masked_diffusion_loss(
+            diff_logits, x0, x_t, t_tok, model.mask_id, region, diff_avg
+        )
+        w_diff, w_ar = (kappa, 1.0 - kappa) if mix == "kappa" else (alpha, 1.0)
+        w_diff = w_diff * diff_scale
+        loss = w_ar * l_ar + w_diff * l_diff
+        metrics.update({
+            "loss_ar": l_ar.item(), "loss_diff": l_diff.item(), "loss": loss.item(),
+            "diff_ce": diff_ce, "diff_acc": diff_acc, "mask_frac": mask_frac,
+            "diff_on": 1.0, "w_ar": w_ar, "w_diff": w_diff,
+        })
+        return loss, metrics
+
     ar_logits, _ = model(x0, causal_mask)
     l_ar, metrics = ar_loss(ar_logits, x0, pad_id, mask_pad)
     if not diffusion:
         metrics.update({
             "loss_ar": l_ar.item(), "loss_diff": 0.0, "loss": l_ar.item(),
-            "diff_ce": 0.0, "mask_frac": 0.0, "diff_on": 0.0,
+            "diff_ce": 0.0, "diff_acc": 0.0, "mask_frac": 0.0, "diff_on": 0.0,
             "w_ar": 1.0, "w_diff": 0.0,
         })
         return l_ar, metrics
@@ -657,7 +813,7 @@ def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.
     region = ~prefix
     if mask_pad and pad_id is not None:
         region = region & ~pad_token_mask(x0, pad_id)  # padding is neither noised-for-loss nor counted
-    l_diff, (diff_ce, mask_frac) = masked_diffusion_loss(
+    l_diff, (diff_ce, mask_frac, diff_acc) = masked_diffusion_loss(
         diff_logits, x0, x_t, t, model.mask_id, region, diff_avg
     )
 
@@ -665,6 +821,7 @@ def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.
         w_diff, w_ar = kappa, 1.0 - kappa
     else:
         w_diff, w_ar = alpha, 1.0
+    w_diff = w_diff * diff_scale
     loss = w_ar * l_ar + w_diff * l_diff
     metrics.update({
         "loss_ar": l_ar.item(),
@@ -672,6 +829,7 @@ def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.
         "loss": loss.item(),
         # unweighted masked-token CE (the `diff` loss is a time-weighted version)
         "diff_ce": diff_ce,
+        "diff_acc": diff_acc,
         "mask_frac": mask_frac,
         "diff_on": 1.0,
         "w_ar": w_ar,
@@ -1219,6 +1377,146 @@ def fmt_time(seconds):
     return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{secs:02d}s"
 
 
+@torch.no_grad()
+def evaluate_diffusion(model, batches, device, pad_id, block_size, mask_pad=True,
+                       seed=1234, max_rows=256, hi_noise=0.7):
+    """Masked-token CE and accuracy of the diffusion head on the fixed validation rows,
+    in the same block-wise dual-stream format used for training. The noise is drawn from
+    a seeded generator, so the number is comparable across steps. The `hi` numbers cover
+    only blocks with noise level t >= hi_noise (mostly masked, the drafting regime)."""
+    was_training = model.training
+    model.eval()
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed)
+    n = n_hi = rows = 0
+    ce_sum = ce_hi = acc_sum = acc_hi = 0.0
+    wl_sum = 0.0
+    region_total = 0
+    for item in batches:
+        batch = (item[0] if isinstance(item, tuple) else item).to(device)
+        x0 = batch[:, :-1]
+        x_t, t_tok, region = block_noisy_inputs(
+            x0, model.mask_id, block_size, pad_id, mask_pad, "stratified", gen
+        )
+        diff_logits, _ = block_dual_forward(model, x0, x_t, block_size)
+        masked = (x_t == model.mask_id) & region
+        if masked.any():
+            lg = diff_logits[masked].float()
+            tgt = x0[masked]
+            ce = F.cross_entropy(lg, tgt, reduction="none")
+            ok = (lg.argmax(-1) == tgt).float()
+            hi = t_tok[masked] >= hi_noise
+            n += ce.numel()
+            ce_sum += ce.sum().item()
+            acc_sum += ok.sum().item()
+            n_hi += int(hi.sum().item())
+            ce_hi += (ce * hi.float()).sum().item()
+            acc_hi += (ok * hi.float()).sum().item()
+            wl_sum += (ce * diffusion_time_weight(t_tok[masked])).sum().item()
+        region_total += int(region.sum().item())
+        rows += x0.size(0)
+        if rows >= max_rows:
+            break
+    model.train(was_training)
+    nan = float("nan")
+    return {
+        "diff_ce": ce_sum / n if n else nan,
+        "diff_acc": acc_sum / n if n else nan,
+        "diff_ce_hi": ce_hi / n_hi if n_hi else nan,
+        "diff_acc_hi": acc_hi / n_hi if n_hi else nan,
+        "diff_loss": wl_sum / max(region_total, 1),
+        "masked_tokens": n,
+        "rows": rows,
+    }
+
+
+@torch.no_grad()
+def evaluate_drafting(model, batches, device, pad_id, k=8, prefix_lens=(32, 64, 128, 192),
+                      max_rows=128):
+    """Speculative-decoding acceptance measured on held-out text, batched.
+
+    For each prefix length n the true text x[:n] is the verified prefix; the diffusion
+    pass drafts k tokens after it; the AR pass scores prefix+draft; a draft token is
+    accepted if it equals the AR argmax and every earlier draft token was accepted. This
+    is exactly the rule in speculative_generate, evaluated on real prefixes.
+
+    Per draft position j (1-based):
+      cond[j]  = P(position j accepted | positions 1..j-1 accepted)
+      cum[j]   = P(positions 1..j all accepted)
+      truth[j] = P(draft token j equals the true next token), for reference
+    tokens_per_cycle = 1 + mean accepted drafts; TPF = tokens_per_cycle / 2 (two passes/cycle).
+    """
+    was_training = model.training
+    model.eval()
+    reached = torch.zeros(k, dtype=torch.float64)
+    matched = torch.zeros(k, dtype=torch.float64)
+    truth = torch.zeros(k, dtype=torch.float64)
+    cycles = 0
+    rows = 0
+    for item in batches:
+        batch = (item[0] if isinstance(item, tuple) else item).to(device)
+        x = batch[:, :-1]
+        for n in prefix_lens:
+            if n + k > x.size(1):
+                continue
+            seg = x[:, :n + k]
+            valid = ~pad_token_mask(seg, pad_id).any(dim=1)
+            if not valid.any():
+                continue
+            seg = seg[valid]
+            ctx = seg[:, :n]
+            masks = torch.full((seg.size(0), k), model.mask_id, dtype=torch.long, device=device)
+            draft_logits, _ = model(torch.cat((ctx, masks), 1), make_tidar_mask(n + k, n, device))
+            draft = draft_logits[:, n:].argmax(-1)
+            ar_logits, _ = model(torch.cat((ctx, draft), 1), make_causal_mask(n + k, device))
+            ar_pred = ar_logits[:, n - 1:n - 1 + k].argmax(-1)
+            match = (ar_pred == draft).long()
+            run = match.cumprod(dim=1)                       # 1 while the accepted prefix continues
+            prev = torch.cat((torch.ones_like(run[:, :1]), run[:, :-1]), dim=1)
+            reached += prev.sum(0).double().cpu()
+            matched += run.sum(0).double().cpu()
+            truth += (draft == seg[:, n:]).sum(0).double().cpu()
+            cycles += seg.size(0)
+        rows += x.size(0)
+        if rows >= max_rows:
+            break
+    model.train(was_training)
+    if cycles == 0:
+        return {"cycles": 0, "k": k}
+    accepted = (matched.sum() / cycles).item()
+    return {
+        "k": k,
+        "cycles": cycles,
+        "accepted_per_cycle": accepted,
+        "tokens_per_cycle": 1.0 + accepted,
+        "tpf": (1.0 + accepted) / 2.0,
+        "cond": [(matched[j] / reached[j]).item() if reached[j] > 0 else float("nan") for j in range(k)],
+        "cum": [(matched[j] / cycles).item() for j in range(k)],
+        "truth": [(truth[j] / cycles).item() for j in range(k)],
+    }
+
+
+def format_diffusion_validation(res):
+    return (
+        f"masked CE={res['diff_ce']:.3f} acc={res['diff_acc']:.2%} | "
+        f"high-noise (t>=0.7) CE={res['diff_ce_hi']:.3f} acc={res['diff_acc_hi']:.2%} | "
+        f"weighted loss={res['diff_loss']:.3f} | masked tokens={res['masked_tokens']:,}"
+    )
+
+
+def format_drafting_validation(res):
+    if not res.get("cycles"):
+        return "no usable validation rows"
+    fmt = lambda xs: " ".join(f"{x:.2f}" for x in xs)
+    return (
+        f"k={res['k']}: accepted/cycle={res['accepted_per_cycle']:.2f} "
+        f"tokens/cycle={res['tokens_per_cycle']:.2f} TPF={res['tpf']:.2f} (AR=1.00) "
+        f"| P(accept pos j | earlier ok): {fmt(res['cond'])} "
+        f"| P(first j accepted): {fmt(res['cum'])} "
+        f"| draft==truth: {fmt(res['truth'])} | cycles={res['cycles']}"
+    )
+
+
 def collect_val_batches(val_loader, min_tokens):
     """Materialise a fixed validation set once, so every evaluation sees the
     same batches and results are comparable across steps."""
@@ -1446,6 +1744,8 @@ def speculative_generate(model, tokenizer, prompt, max_tokens, device, k=8, max_
     generated = torch.tensor([ids], dtype=torch.long, device=device)
     keep = max(1, max_context - k)
     cycles = produced = accepted = 0
+    pos_reached = [0] * k    # cycles in which draft position j was reached (first j-1 accepted)
+    pos_matched = [0] * k    # cycles in which draft position j was accepted
 
     while produced < max_tokens:
         ctx = generated[:, -keep:]
@@ -1460,6 +1760,11 @@ def speculative_generate(model, tokenizer, prompt, max_tokens, device, k=8, max_
         new = torch.cat((draft[:, :m], ar_pred[:, m:m + 1]), dim=1)[0].tolist()
         cycles += 1
         accepted += m
+        for j in range(k):
+            if m >= j:
+                pos_reached[j] += 1
+            if m >= j + 1:
+                pos_matched[j] += 1
         stop = False
         if bos is not None and bos in new:
             new = new[:new.index(bos)]
@@ -1479,6 +1784,8 @@ def speculative_generate(model, tokenizer, prompt, max_tokens, device, k=8, max_
         "tokens_per_cycle": produced / max(cycles, 1),
         "accepted_drafts_per_cycle": accepted / max(cycles, 1),
         "tpf": produced / max(2 * cycles, 1),
+        "pos_reached": pos_reached,
+        "pos_matched": pos_matched,
     }
     try:
         text = tokenizer.decode(generated[0].tolist())
@@ -1549,6 +1856,18 @@ def main():
     parser.add_argument("--mask-pad", action=argparse.BooleanOptionalAction, default=True,
                         help="Exclude BOS padding positions from the loss (use --no-mask-pad for the old behaviour)")
     parser.add_argument("--t-sampling", choices=["stratified", "uniform"], default="stratified")
+    parser.add_argument("--diff-mode", choices=["block", "span"], default="block",
+                        help="block: paper-style block-wise dual-stream training over the whole row "
+                             "(default). span: legacy single noised suffix per row.")
+    parser.add_argument("--block-size", type=int, default=8,
+                        help="Diffusion block length for --diff-mode block (match --speculative-k)")
+    parser.add_argument("--diff-ramp-steps", type=int, default=100,
+                        help="Ramp the diffusion weight 0 -> alpha over this many optimizer steps "
+                             "after the AR-only stage (0 = no ramp)")
+    parser.add_argument("--val-draft-k", type=int, default=8,
+                        help="Draft width for the acceptance validation metric")
+    parser.add_argument("--val-draft-rows", type=int, default=128,
+                        help="Validation rows used for the acceptance metric")
     parser.add_argument("--speculative-k", type=int, default=0,
                         help="With --generate-tokens: greedy self-speculation, drafting k tokens per cycle")
     parser.add_argument(
@@ -1593,6 +1912,11 @@ def main():
         diff_avg=args.diff_avg,
         t_sampling=args.t_sampling,
         mask_pad=args.mask_pad,
+        diff_mode=args.diff_mode,
+        block_size=args.block_size,
+        diff_ramp_steps=args.diff_ramp_steps,
+        val_draft_k=args.val_draft_k,
+        val_draft_rows=args.val_draft_rows,
     )
     cfg, device = auto_hardware(cfg)
     if cfg.smoke_test:
@@ -1785,12 +2109,31 @@ def main():
             model_to_eval, val_cache["batches"], device, cfg.val_tokens, pad_id
         )
 
+    def diffusion_validation(model_to_eval, batches=None):
+        """(diffusion validation, drafting acceptance) on the fixed validation rows."""
+        if batches is None:
+            if "batches" not in val_cache:
+                val_cache["batches"] = collect_val_batches(val_loader, cfg.val_tokens)
+            batches = val_cache["batches"]
+        d = evaluate_diffusion(
+            model_to_eval, batches, device, pad_id, cfg.block_size, cfg.mask_pad,
+            max_rows=cfg.val_draft_rows * 2,
+        )
+        a = evaluate_drafting(
+            model_to_eval, batches, device, pad_id, k=cfg.val_draft_k,
+            max_rows=cfg.val_draft_rows,
+        )
+        return d, a
+
     if args.eval_only:
         res = validation_report(model)
         bpb, bpb_note = headline_bpb(res, cfg.mask_pad)
         if ddp_rank == 0:
             print(f"[EVAL] BPB={bpb:.4f}  ({bpb_note})")
             print(f"[EVAL] {format_validation(res)}")
+            d_res, a_res = diffusion_validation(model)
+            print(f"[EVAL-DIFF] {format_diffusion_validation(d_res)}")
+            print(f"[EVAL-DRAFT] {format_drafting_validation(a_res)}")
             run_nanochat_core(
                 model,
                 tokenizer,
@@ -1815,6 +2158,18 @@ def main():
                     f"tokens/cycle={spec['tokens_per_cycle']:.2f} "
                     f"drafts accepted/cycle={spec['accepted_drafts_per_cycle']:.2f} "
                     f"TPF={spec['tpf']:.2f} (AR=1.00)"
+                )
+                cond = [
+                    f"{m / r:.2f}" if r else "n/a"
+                    for m, r in zip(spec["pos_matched"], spec["pos_reached"])
+                ]
+                cum = [f"{m / max(spec['cycles'], 1):.2f}" for m in spec["pos_matched"]]
+                print(
+                    f"[SPEC-POS] P(accept pos j | earlier ok), j=1..{args.speculative_k}: "
+                    + " ".join(cond)
+                )
+                print(
+                    f"[SPEC-POS] P(first j accepted), j=1..{args.speculative_k}: " + " ".join(cum)
                 )
         else:
             text = greedy_generate(
@@ -1862,6 +2217,17 @@ def main():
             f"[CONFIG] loss: {mix_text} | diffusion pass off for the first "
             f"{ar_warmup_steps} steps (AR-only stage) | diff avg={cfg.diff_avg} "
             f"t={cfg.t_sampling} | padding {'masked' if cfg.mask_pad else 'in loss'}"
+        )
+        if cfg.diff_mode == "block":
+            diff_text = (
+                f"block-wise dual-stream, block={cfg.block_size}, one noise level per block"
+            )
+        else:
+            diff_text = "legacy single span (one noised suffix per row)"
+        print(
+            f"[CONFIG] diffusion: {diff_text} | weight ramp 0->{cfg.alpha:g} over "
+            f"{cfg.diff_ramp_steps} steps | acceptance val: k={cfg.val_draft_k} "
+            f"on {cfg.val_draft_rows} rows"
         )
         print(
             f"[CONFIG] precision={precision_label} compile={cfg.compile_model} | "
@@ -1926,6 +2292,10 @@ def main():
 
         progress = global_step / max(total_steps, 1)
         kappa = 0.1 + 0.5 * progress
+        diff_scale = 1.0
+        if cfg.diff_ramp_steps > 0:
+            since_on = global_step - ar_warmup_steps * cfg.grad_accum_steps
+            diff_scale = min(1.0, max(0.0, (since_on + 1) / (cfg.diff_ramp_steps * cfg.grad_accum_steps)))
         with torch.amp.autocast(
             device_type=device.type,
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
@@ -1937,6 +2307,7 @@ def main():
                 t_sampling=cfg.t_sampling,
                 diffusion=(global_step // cfg.grad_accum_steps) >= ar_warmup_steps,
                 mask_pad=cfg.mask_pad,
+                diff_mode=cfg.diff_mode, block_size=cfg.block_size, diff_scale=diff_scale,
             )
             loss = loss / cfg.grad_accum_steps
 
@@ -1991,7 +2362,7 @@ def main():
                 n = max(interval_micro, 1)
                 avg = {k: v / n for k, v in interval.items()}
                 diff_active = interval_diff_on > 0
-                for dk in ("loss_diff", "diff_ce", "mask_frac", "w_diff"):
+                for dk in ("loss_diff", "diff_ce", "diff_acc", "mask_frac", "w_diff"):
                     # average the diffusion terms only over micro-batches that ran it
                     avg[dk] = interval.get(dk, 0.0) / max(interval_diff_on, 1.0)
                 flops_per_second = 12 * param_count * throughput  # AR + diffusion passes
@@ -2022,7 +2393,10 @@ def main():
                             f"pad={avg['pad_frac']:.1%}"
                         )
                 if diff_active:
-                    line1 += f" | diff_ce={avg['diff_ce']:.3f} mask={avg['mask_frac']:.1%}"
+                    line1 += (
+                        f" | diff_ce={avg['diff_ce']:.3f} diff_acc={avg['diff_acc']:.2%} "
+                        f"mask={avg['mask_frac']:.1%}"
+                    )
                 if diff_active:
                     share = avg["w_diff"] * avg["loss_diff"] / max(avg["loss"], 1e-9)
                     mix_now = (
@@ -2059,6 +2433,11 @@ def main():
             res = validation_report(unwrap_model(model))
             model.train()
             print(f"[VAL step={opt_step}] {format_validation(res)}")
+            if opt_step >= ar_warmup_steps:
+                d_res, a_res = diffusion_validation(unwrap_model(model))
+                model.train()
+                print(f"[VAL-DIFF step={opt_step}] {format_diffusion_validation(d_res)}")
+                print(f"[VAL-DRAFT step={opt_step}] {format_drafting_validation(a_res)}")
             paused_total += time.time() - t0
 
         if (
@@ -2153,6 +2532,9 @@ def main():
         bpb, bpb_note = headline_bpb(res, cfg.mask_pad)
         print(f"[METRIC] BPB={bpb:.4f}  ({bpb_note})")
         print(f"[METRIC] {format_validation(res)}")
+        d_res, a_res = diffusion_validation(model, smoke_eval if cfg.smoke_test else None)
+        print(f"[METRIC-DIFF] {format_diffusion_validation(d_res)}")
+        print(f"[METRIC-DRAFT] {format_drafting_validation(a_res)}")
         print(f"[DONE] Saved {final_path}")
 
 
