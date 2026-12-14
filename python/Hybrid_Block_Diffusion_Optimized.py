@@ -67,6 +67,12 @@ class Config:
     sample_every: int = 400        # print a sample every N optimizer steps (-1 = off)
     sample_prompt: str = "Once upon a time, there was a little girl named Lily."
     sample_tokens: int = 80
+    # --- loss design (see Nemotron-Labs-Diffusion, arXiv 2607.05722) ---
+    loss_mix: str = "paper"        # "paper": ar + alpha*diff | "kappa": kappa*diff + (1-kappa)*ar
+    alpha: float = 0.3             # diffusion weight in "paper" mode
+    ar_warmup_frac: float = 0.35   # leading fraction of steps trained AR-only (diffusion pass skipped)
+    diff_avg: str = "global"       # "global": divide by all region tokens | "per-sample": by masked count
+    t_sampling: str = "stratified" # "stratified" (one t per stratum of the batch) | "uniform"
 
 
 def rms_norm(x):
@@ -550,82 +556,111 @@ def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
     return evaluate_bpb_detailed(model, batch_source, device, eval_tokens)["bits_per_token"]
 
 
-def diffusion_loss(logits, x0, x_t, t, mask_id, return_stats=False):
-    logits = logits.reshape(-1, logits.size(-1)).float()
-    x0 = x0.reshape(-1)
-    x_t = x_t.reshape(-1)
-    masked = x_t == mask_id
-    if not masked.any():
-        zero = logits.sum() * 0.0
-        if return_stats:
-            return zero, (0.0, 0.0, float(masked.numel()))
-        return zero
-
-    ce = F.cross_entropy(logits.float(), x0, reduction="none")
+def diffusion_time_weight(t):
+    """|alpha'(t)| / (1 - alpha(t)) for the cosine schedule, per sample."""
     eps = 1e-5
     alpha_t = alpha_cosine(t)
     alpha_next = alpha_cosine((t + eps).clamp(max=1))
     alpha_prime = (alpha_next - alpha_t) / eps
-    weight = alpha_prime.abs() / (1 - alpha_t).clamp(min=1e-6)
-    weight = weight.reshape(-1)[0]
-    loss = ((ce * masked.float() * weight).sum()
-            / masked.float().sum().clamp(min=1))
-    if return_stats:
-        # unweighted masked CE sum, masked count, token count (for logging)
-        masked_f = masked.float()
-        return loss, ((ce.detach() * masked_f).sum(), masked_f.sum(), float(masked.numel()))
-    return loss
+    return alpha_prime.abs() / (1 - alpha_t).clamp(min=1e-6)
 
 
-def joint_loss(model, x0, kappa, causal_mask, pad_id=None):
+def masked_diffusion_loss(logits, x0, x_t, t, mask_id, region, avg="global"):
+    """Time-weighted masked-token cross-entropy, vectorised over the batch.
+
+    avg="global":     sum of weighted losses / number of tokens in the diffusion
+                      region of the whole batch (paper Eq. 5). The per-token weight
+                      times the masked fraction is bounded by pi/2, so a few
+                      small-t samples cannot dominate the batch.
+    avg="per-sample": each sample is divided by its own masked count, then the
+                      samples are averaged (paper Eq. 4, the noisier choice).
+    Returns (loss, (unweighted masked CE, masked fraction of the region)).
+    """
+    b = x0.size(0)
+    masked = (x_t == mask_id) & region
+    region_tokens = region.float().sum().clamp(min=1.0)
+    n_masked = masked.sum()
+    if n_masked.item() == 0:
+        return logits.sum() * 0.0, (0.0, 0.0)
+    ce = F.cross_entropy(logits[masked].float(), x0[masked], reduction="none")
+    sample_idx = torch.arange(b, device=x0.device)[:, None].expand_as(masked)[masked]
+    weighted = ce * diffusion_time_weight(t)[sample_idx]
+    if avg == "global":
+        loss = weighted.sum() / region_tokens
+    else:
+        total = torch.zeros(b, device=x0.device, dtype=weighted.dtype).index_add(0, sample_idx, weighted)
+        count = torch.zeros(b, device=x0.device, dtype=weighted.dtype).index_add(
+            0, sample_idx, torch.ones_like(weighted)
+        )
+        loss = (total / count.clamp(min=1.0)).sum() / b
+    return loss, (ce.detach().mean().item(), n_masked.item() / region_tokens.item())
+
+
+def joint_loss(model, x0, kappa, causal_mask, pad_id=None, mix="paper", alpha=0.3,
+               diff_avg="global", t_sampling="stratified", diffusion=True):
+    """AR loss + block-diffusion loss.
+
+    mix="paper": loss = ar + alpha * diff   (alpha fixed, as in the paper)
+    mix="kappa": loss = kappa * diff + (1 - kappa) * ar   (original schedule)
+    diffusion=False skips the diffusion forward pass entirely (AR-only stage).
+    """
     b, length = x0.shape
     ar_logits, _ = model(x0, causal_mask)
     l_ar, metrics = ar_loss(ar_logits, x0, pad_id)
+    if not diffusion:
+        metrics.update({
+            "loss_ar": l_ar.item(), "loss_diff": 0.0, "loss": l_ar.item(),
+            "diff_ce": 0.0, "mask_frac": 0.0, "diff_on": 0.0,
+            "w_ar": 1.0, "w_diff": 0.0,
+        })
+        return l_ar, metrics
 
-    t = torch.empty(b, device=x0.device).uniform_(0.05, 0.95)
+    device = x0.device
+    if t_sampling == "stratified":
+        # One t per equal-probability stratum of [0.05, 0.95], shuffled. Same
+        # marginal as uniform sampling but far less batch-to-batch variance.
+        u = (torch.arange(b, device=device) + torch.rand(b, device=device)) / b
+        u = u[torch.randperm(b, device=device)]
+        t = 0.05 + 0.9 * u
+    else:
+        t = torch.empty(b, device=device).uniform_(0.05, 0.95)
     p_lens = torch.randint(length // 4, max(length // 4 + 1, 3 * length // 4), (b,))
     p_lens = p_lens.clamp(max=length - 1)
-    p_lens_device = p_lens.to(x0.device)
+    p_lens_device = p_lens.to(device)
 
     x_t_full = corrupt(x0, t, model.mask_id, alpha_cosine)
-    positions = torch.arange(length, device=x0.device)[None, :]
+    positions = torch.arange(length, device=device)[None, :]
     prefix = positions < p_lens_device[:, None]
     x_t = torch.where(prefix, x0, x_t_full)
 
     row = positions[:, :, None]
     col = positions[:, None, :]
     p = p_lens_device[:, None, None]
-    tidar = torch.zeros(b, length, length, device=x0.device)
+    tidar = torch.zeros(b, length, length, device=device)
     tidar.masked_fill_((row < p) & (col < p) & (col > row), float("-inf"))
     tidar.masked_fill_((row < p) & (col >= p), float("-inf"))
 
     diff_logits, _ = model(x_t, tidar)
-    l_diff_sum = None
-    ce_sum, n_masked, n_region = 0.0, 0.0, 0.0
-    for i in range(b):
-        p_len = int(p_lens[i])
-        l_i, (s_ce, s_masked, s_region) = diffusion_loss(
-            diff_logits[i:i+1, p_len:, :],
-            x0[i:i+1, p_len:],
-            x_t[i:i+1, p_len:],
-            t[i:i+1],
-            model.mask_id,
-            return_stats=True,
-        )
-        l_diff_sum = l_i if l_diff_sum is None else l_diff_sum + l_i
-        ce_sum = ce_sum + s_ce
-        n_masked = n_masked + s_masked
-        n_region += s_region
+    region = ~prefix
+    l_diff, (diff_ce, mask_frac) = masked_diffusion_loss(
+        diff_logits, x0, x_t, t, model.mask_id, region, diff_avg
+    )
 
-    l_diff = l_diff_sum / b
-    loss = kappa * l_diff + (1 - kappa) * l_ar
+    if mix == "kappa":
+        w_diff, w_ar = kappa, 1.0 - kappa
+    else:
+        w_diff, w_ar = alpha, 1.0
+    loss = w_ar * l_ar + w_diff * l_diff
     metrics.update({
         "loss_ar": l_ar.item(),
         "loss_diff": l_diff.item(),
         "loss": loss.item(),
-        # unweighted masked-token CE (the `diff` loss is this times a time weight)
-        "diff_ce": float(ce_sum) / max(float(n_masked), 1.0),
-        "mask_frac": float(n_masked) / max(n_region, 1.0),
+        # unweighted masked-token CE (the `diff` loss is a time-weighted version)
+        "diff_ce": diff_ce,
+        "mask_frac": mask_frac,
+        "diff_on": 1.0,
+        "w_ar": w_ar,
+        "w_diff": w_diff,
     })
     return loss, metrics
 
@@ -1355,6 +1390,72 @@ def greedy_generate(model, tokenizer, prompt, max_tokens, device,
         return str(generated[0].tolist())
 
 
+@torch.no_grad()
+def speculative_generate(model, tokenizer, prompt, max_tokens, device, k=8, max_context=256):
+    """Greedy linear self-speculation (paper Sec. 3.3), no KV cache.
+
+    Each cycle: (1) the diffusion pass drafts k tokens in parallel after the
+    verified prefix; (2) the AR pass scores prefix+draft causally; (3) the longest
+    draft prefix that matches the AR argmax is accepted, plus one extra AR token.
+    The text equals greedy AR decoding; only the number of forward passes changes.
+    Returns (text, stats). A cycle costs two forward passes, so TPF = tokens / (2 * cycles).
+    """
+    model.eval()
+    try:
+        encoded = tokenizer.encode(prompt)
+        ids = encoded.ids if hasattr(encoded, "ids") else encoded
+    except Exception:
+        ids = []
+    ids = list(ids)
+    bos = getattr(tokenizer, "get_bos_token_id", lambda: None)()
+    if bos is not None and (not ids or ids[0] != bos):
+        ids.insert(0, bos)
+    if not ids:
+        ids = [0]
+    generated = torch.tensor([ids], dtype=torch.long, device=device)
+    keep = max(1, max_context - k)
+    cycles = produced = accepted = 0
+
+    while produced < max_tokens:
+        ctx = generated[:, -keep:]
+        n = ctx.size(1)
+        masks = torch.full((1, k), model.mask_id, dtype=torch.long, device=device)
+        draft_logits, _ = model(torch.cat((ctx, masks), dim=1), make_tidar_mask(n + k, n, device))
+        draft = draft_logits[:, n:].argmax(-1)                       # [1, k]
+        ar_logits, _ = model(torch.cat((ctx, draft), dim=1), make_causal_mask(n + k, device))
+        ar_pred = ar_logits[:, n - 1:].argmax(-1)                    # [1, k + 1]
+        match = (ar_pred[:, :k] == draft)[0].int()
+        m = int(match.cumprod(0).sum().item())                       # accepted draft prefix
+        new = torch.cat((draft[:, :m], ar_pred[:, m:m + 1]), dim=1)[0].tolist()
+        cycles += 1
+        accepted += m
+        stop = False
+        if bos is not None and bos in new:
+            new = new[:new.index(bos)]
+            stop = True
+        new = new[:max_tokens - produced]
+        if new:
+            generated = torch.cat(
+                (generated, torch.tensor([new], dtype=torch.long, device=device)), dim=1
+            )
+        produced += len(new)
+        if stop:
+            break
+
+    stats = {
+        "cycles": cycles,
+        "tokens": produced,
+        "tokens_per_cycle": produced / max(cycles, 1),
+        "accepted_drafts_per_cycle": accepted / max(cycles, 1),
+        "tpf": produced / max(2 * cycles, 1),
+    }
+    try:
+        text = tokenizer.decode(generated[0].tolist())
+    except Exception:
+        text = str(generated[0].tolist())
+    return text, stats
+
+
 def unwrap_model(model):
     model = model.module if hasattr(model, "module") else model
     return getattr(model, "_orig_mod", model)
@@ -1407,6 +1508,16 @@ def main():
     parser.add_argument("--sample-prompt",
                         default="Once upon a time, there was a little girl named Lily.")
     parser.add_argument("--sample-tokens", type=int, default=80)
+    parser.add_argument("--loss-mix", choices=["paper", "kappa"], default="paper",
+                        help="paper: ar + alpha*diff (fixed). kappa: kappa*diff + (1-kappa)*ar with kappa 0.1->0.6")
+    parser.add_argument("--alpha", type=float, default=0.3,
+                        help="Diffusion loss weight in --loss-mix paper (aim for alpha*diff ~ ar in the log)")
+    parser.add_argument("--ar-warmup-frac", type=float, default=0.35,
+                        help="Leading fraction of steps trained AR-only; the diffusion pass is skipped (faster)")
+    parser.add_argument("--diff-avg", choices=["global", "per-sample"], default="global")
+    parser.add_argument("--t-sampling", choices=["stratified", "uniform"], default="stratified")
+    parser.add_argument("--speculative-k", type=int, default=0,
+                        help="With --generate-tokens: greedy self-speculation, drafting k tokens per cycle")
     parser.add_argument(
         "--prepare-token-cache",
         action="store_true",
@@ -1443,6 +1554,11 @@ def main():
         sample_every=args.sample_every,
         sample_prompt=args.sample_prompt,
         sample_tokens=args.sample_tokens,
+        loss_mix=args.loss_mix,
+        alpha=args.alpha,
+        ar_warmup_frac=args.ar_warmup_frac,
+        diff_avg=args.diff_avg,
+        t_sampling=args.t_sampling,
     )
     cfg, device = auto_hardware(cfg)
     if cfg.smoke_test:
@@ -1652,13 +1768,28 @@ def main():
             torch.distributed.destroy_process_group()
         return
     if args.generate_tokens > 0:
-        text = greedy_generate(
-            model, tokenizer, args.prompt, args.generate_tokens, device,
-            temperature=args.temperature, top_p=args.top_p,
-            max_context=cfg.seq_len,
-        )
-        if ddp_rank == 0:
-            print(text)
+        if args.speculative_k > 0:
+            text, spec = speculative_generate(
+                unwrap_model(model), tokenizer, args.prompt, args.generate_tokens,
+                device, k=args.speculative_k, max_context=cfg.seq_len,
+            )
+            if ddp_rank == 0:
+                print(text)
+                print(
+                    f"[SPEC] greedy self-speculation (temperature ignored), k={args.speculative_k}: "
+                    f"{spec['tokens']} tokens in {spec['cycles']} cycles | "
+                    f"tokens/cycle={spec['tokens_per_cycle']:.2f} "
+                    f"drafts accepted/cycle={spec['accepted_drafts_per_cycle']:.2f} "
+                    f"TPF={spec['tpf']:.2f} (AR=1.00)"
+                )
+        else:
+            text = greedy_generate(
+                model, tokenizer, args.prompt, args.generate_tokens, device,
+                temperature=args.temperature, top_p=args.top_p,
+                max_context=cfg.seq_len,
+            )
+            if ddp_rank == 0:
+                print(text)
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
         return
@@ -1674,6 +1805,7 @@ def main():
     tokens_per_step = cfg.batch_size * cfg.seq_len * cfg.grad_accum_steps * world_size
     start_opt_step = global_step // cfg.grad_accum_steps
     warmdown_start = int(cfg.num_steps * (1.0 - cfg.warmdown_ratio))
+    ar_warmup_steps = int(cfg.ar_warmup_frac * cfg.num_steps)
     if ddp_rank == 0:
         kappa_start = 0.1 + 0.5 * global_step / max(total_steps, 1)
         launch_tokens = max(0, cfg.num_steps - start_opt_step) * tokens_per_step
@@ -1686,7 +1818,16 @@ def main():
         print(
             f"[CONFIG] lr peak={cfg.lr:.1e} warmup={cfg.warmup_steps} "
             f"warmdown {warmdown_start}->{cfg.num_steps} "
-            f"(cosine to {cfg.final_lr_frac:.0%}) | kappa {kappa_start:.2f}->0.60"
+            f"(cosine to {cfg.final_lr_frac:.0%})"
+        )
+        if cfg.loss_mix == "kappa":
+            mix_text = f"kappa*diff+(1-kappa)*ar, kappa {kappa_start:.2f}->0.60"
+        else:
+            mix_text = f"ar + {cfg.alpha:g}*diff (fixed)"
+        print(
+            f"[CONFIG] loss: {mix_text} | diffusion pass off for the first "
+            f"{ar_warmup_steps} steps (AR-only stage) | diff avg={cfg.diff_avg} "
+            f"t={cfg.t_sampling}"
         )
         print(
             f"[CONFIG] precision={precision_label} compile={cfg.compile_model} | "
@@ -1701,6 +1842,7 @@ def main():
     last_log_global_step = global_step
     interval = {}                 # running sums of per-micro-batch metrics
     interval_micro = 0
+    interval_diff_on = 0.0        # micro-batches that ran the diffusion pass
     gnorm_sum, gnorm_count, clip_count = 0.0, 0, 0
     real_tokens = 0.0             # non-pad tokens consumed by this rank, this launch
     paused_total = 0.0            # seconds spent in eval/sample/save (not training)
@@ -1751,7 +1893,12 @@ def main():
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
             enabled=use_autocast,
         ):
-            loss, metrics = joint_loss(model, batch, kappa, causal_mask, pad_id)
+            loss, metrics = joint_loss(
+                model, batch, kappa, causal_mask, pad_id,
+                mix=cfg.loss_mix, alpha=cfg.alpha, diff_avg=cfg.diff_avg,
+                t_sampling=cfg.t_sampling,
+                diffusion=(global_step // cfg.grad_accum_steps) >= ar_warmup_steps,
+            )
             loss = loss / cfg.grad_accum_steps
 
         loss.backward()
@@ -1759,6 +1906,7 @@ def main():
         for key, value in metrics.items():
             interval[key] = interval.get(key, 0.0) + value
         interval_micro += 1
+        interval_diff_on += metrics.get("diff_on", 1.0)
         real_tokens += batch.numel() * (1.0 - metrics.get("pad_frac", 0.0))
 
         if global_step % cfg.grad_accum_steps != 0:
@@ -1803,6 +1951,10 @@ def main():
             if ddp_rank == 0:
                 n = max(interval_micro, 1)
                 avg = {k: v / n for k, v in interval.items()}
+                diff_active = interval_diff_on > 0
+                for dk in ("loss_diff", "diff_ce", "mask_frac", "w_diff"):
+                    # average the diffusion terms only over micro-batches that ran it
+                    avg[dk] = interval.get(dk, 0.0) / max(interval_diff_on, 1.0)
                 flops_per_second = 12 * param_count * throughput  # AR + diffusion passes
                 mfu_text = (
                     f" mfu={100 * flops_per_second / peak_flops:.1f}%"
@@ -1816,19 +1968,29 @@ def main():
                 train_time = now - launch_start - paused_total
                 steps_done = max(opt_step - start_opt_step, 1)
                 eta = (cfg.num_steps - opt_step) * train_time / steps_done
+                diff_text = f"{avg['loss_diff']:.3f}" if diff_active else "off"
                 line1 = (
                     f"[step={opt_step}/{cfg.num_steps}] "
                     f"loss={avg['loss']:.3f} ar={avg['loss_ar']:.3f} "
-                    f"diff={avg['loss_diff']:.3f} acc={avg['ar_acc']:.2%}"
+                    f"diff={diff_text} acc={avg['ar_acc']:.2%}"
                 )
                 if "ar_np" in avg:
                     line1 += (
                         f" | ar_np={avg['ar_np']:.3f} acc_np={avg['acc_np']:.2%} "
                         f"pad={avg['pad_frac']:.1%}"
                     )
-                line1 += f" | diff_ce={avg['diff_ce']:.3f} mask={avg['mask_frac']:.1%}"
+                if diff_active:
+                    line1 += f" | diff_ce={avg['diff_ce']:.3f} mask={avg['mask_frac']:.1%}"
+                if diff_active:
+                    share = avg["w_diff"] * avg["loss_diff"] / max(avg["loss"], 1e-9)
+                    mix_now = (
+                        f"mix=ar*{avg['w_ar']:.2f}+diff*{avg['w_diff']:.2f} "
+                        f"diff_share={share:.0%}"
+                    )
+                else:
+                    mix_now = "stage=AR-only"
                 line2 = (
-                    f"{'':>10}lr={lr_now:.2e} kappa={kappa:.3f} "
+                    f"{'':>10}lr={lr_now:.2e} {mix_now} "
                     f"gnorm={gnorm_sum / max(gnorm_count, 1):.3f} "
                     f"clip={100 * clip_count / max(gnorm_count, 1):.0f}% | "
                     f"tok/s={throughput:.0f}{mfu_text} | "
@@ -1839,6 +2001,7 @@ def main():
                 print(line2)
             interval = {}
             interval_micro = 0
+            interval_diff_on = 0.0
             gnorm_sum, gnorm_count, clip_count = 0.0, 0, 0
             start_time = time.time()
             paused_at_last_log = paused_total
