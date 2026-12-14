@@ -62,6 +62,11 @@ class Config:
     core_every: int = -1
     core_max_per_task: int = -1
     dataset_cache_dir: str = ""
+    eval_every: int = 200          # validation every N optimizer steps (-1 = off)
+    val_tokens: int = 100000       # size of the fixed validation set
+    sample_every: int = 400        # print a sample every N optimizer steps (-1 = off)
+    sample_prompt: str = "Once upon a time, there was a little girl named Lily."
+    sample_tokens: int = 80
 
 
 def rms_norm(x):
@@ -449,15 +454,30 @@ def corrupt(x0, t, mask_id, alpha_fn):
     return torch.where(keep, x0, torch.full_like(x0, mask_id))
 
 
-def ar_loss(logits, targets):
-    loss = F.cross_entropy(
-        logits[:, :-1].reshape(-1, logits.size(-1)),
-        targets[:, 1:].reshape(-1),
+def ar_loss(logits, targets, pad_id=None):
+    """Next-token cross-entropy. The training loss is unchanged (mean over all
+    positions). When `pad_id` is given, extra metrics exclude padding: the
+    loader pads rows with BOS, so a position whose input AND target are both
+    BOS is padding, which is trivially easy to predict."""
+    shifted_logits = logits[:, :-1]
+    shifted_targets = targets[:, 1:]
+    ce = F.cross_entropy(
+        shifted_logits.reshape(-1, logits.size(-1)),
+        shifted_targets.reshape(-1),
+        reduction="none",
     )
-    accuracy = (
-        logits[:, :-1].argmax(-1) == targets[:, 1:]
-    ).float().mean()
-    return loss, {"ar_acc": accuracy.item()}
+    loss = ce.mean()
+    with torch.no_grad():
+        correct = (shifted_logits.argmax(-1) == shifted_targets).reshape(-1)
+        metrics = {"ar_acc": correct.float().mean().item()}
+        if pad_id is not None:
+            pad = ((targets[:, :-1] == pad_id) & (shifted_targets == pad_id)).reshape(-1)
+            real = (~pad).float()
+            n_real = real.sum().clamp(min=1.0)
+            metrics["ar_np"] = ((ce.detach() * real).sum() / n_real).item()
+            metrics["acc_np"] = ((correct.float() * real).sum() / n_real).item()
+            metrics["pad_frac"] = pad.float().mean().item()
+    return loss, metrics
 
 
 def run_nanochat_core(model, tokenizer, device, nanochat_repo, max_per_task=-1):
@@ -481,10 +501,14 @@ def run_nanochat_core(model, tokenizer, device, nanochat_repo, max_per_task=-1):
 
 
 @torch.no_grad()
-def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
+def evaluate_bpb_detailed(model, batch_source, device, eval_tokens, pad_id=None):
+    """Held-out next-token loss. Note: "bits per token", not bits per byte, so it
+    is only comparable between runs that use the same tokenizer. With `pad_id`,
+    also reports the loss with padding positions excluded."""
+    was_training = model.training
     model.eval()
-    total_nats = 0.0
-    total_tokens = 0
+    nats = nats_np = 0.0
+    n_tok = n_np = 0
     for batch_or_state in batch_source:
         batch = batch_or_state[0] if isinstance(batch_or_state, tuple) else batch_or_state
         batch = batch.to(device)
@@ -492,29 +516,50 @@ def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
         targets = batch[:, 1:]
         eval_mask = make_causal_mask(inputs.size(1), device)
         logits, _ = model(inputs, eval_mask)
-        # FIX: inputs/targets are already shifted by one; don't shift again.
-        loss = F.cross_entropy(
+        # inputs/targets are already shifted by one; don't shift again.
+        ce = F.cross_entropy(
             logits.reshape(-1, logits.size(-1)).float(),
             targets.reshape(-1),
-            reduction="sum",
+            reduction="none",
         )
-        total_nats += loss.item()
-        total_tokens += targets.numel()
-        if total_tokens >= eval_tokens:
+        nats += ce.sum().item()
+        n_tok += targets.numel()
+        if pad_id is not None:
+            real = ~((inputs == pad_id) & (targets == pad_id)).reshape(-1)
+            nats_np += (ce * real.float()).sum().item()
+            n_np += int(real.sum().item())
+        if n_tok >= eval_tokens:
             break
-    model.train()
-    if total_tokens == 0:
-        return float("inf")
-    return (total_nats / total_tokens) / math.log(2)
+    model.train(was_training)
+    inf = float("inf")
+    loss = nats / n_tok if n_tok else inf
+    result = {
+        "loss": loss,
+        "bits_per_token": loss / math.log(2),
+        "tokens": n_tok,
+        "pad_frac": (1.0 - n_np / n_tok) if (pad_id is not None and n_tok) else 0.0,
+    }
+    if pad_id is not None:
+        loss_np = nats_np / n_np if n_np else inf
+        result["loss_nopad"] = loss_np
+        result["bits_per_token_nopad"] = loss_np / math.log(2)
+    return result
 
 
-def diffusion_loss(logits, x0, x_t, t, mask_id):
+def evaluate_bpb(model, batch_source, causal_mask, device, eval_tokens):
+    return evaluate_bpb_detailed(model, batch_source, device, eval_tokens)["bits_per_token"]
+
+
+def diffusion_loss(logits, x0, x_t, t, mask_id, return_stats=False):
     logits = logits.reshape(-1, logits.size(-1)).float()
     x0 = x0.reshape(-1)
     x_t = x_t.reshape(-1)
     masked = x_t == mask_id
     if not masked.any():
-        return logits.sum() * 0.0
+        zero = logits.sum() * 0.0
+        if return_stats:
+            return zero, (0.0, 0.0, float(masked.numel()))
+        return zero
 
     ce = F.cross_entropy(logits.float(), x0, reduction="none")
     eps = 1e-5
@@ -523,14 +568,19 @@ def diffusion_loss(logits, x0, x_t, t, mask_id):
     alpha_prime = (alpha_next - alpha_t) / eps
     weight = alpha_prime.abs() / (1 - alpha_t).clamp(min=1e-6)
     weight = weight.reshape(-1)[0]
-    return ((ce * masked.float() * weight).sum()
+    loss = ((ce * masked.float() * weight).sum()
             / masked.float().sum().clamp(min=1))
+    if return_stats:
+        # unweighted masked CE sum, masked count, token count (for logging)
+        masked_f = masked.float()
+        return loss, ((ce.detach() * masked_f).sum(), masked_f.sum(), float(masked.numel()))
+    return loss
 
 
-def joint_loss(model, x0, kappa, causal_mask):
+def joint_loss(model, x0, kappa, causal_mask, pad_id=None):
     b, length = x0.shape
     ar_logits, _ = model(x0, causal_mask)
-    l_ar, metrics = ar_loss(ar_logits, x0)
+    l_ar, metrics = ar_loss(ar_logits, x0, pad_id)
 
     t = torch.empty(b, device=x0.device).uniform_(0.05, 0.95)
     p_lens = torch.randint(length // 4, max(length // 4 + 1, 3 * length // 4), (b,))
@@ -551,20 +601,32 @@ def joint_loss(model, x0, kappa, causal_mask):
 
     diff_logits, _ = model(x_t, tidar)
     l_diff_sum = None
+    ce_sum, n_masked, n_region = 0.0, 0.0, 0.0
     for i in range(b):
         p_len = int(p_lens[i])
-        l_i = diffusion_loss(
+        l_i, (s_ce, s_masked, s_region) = diffusion_loss(
             diff_logits[i:i+1, p_len:, :],
             x0[i:i+1, p_len:],
             x_t[i:i+1, p_len:],
             t[i:i+1],
             model.mask_id,
+            return_stats=True,
         )
         l_diff_sum = l_i if l_diff_sum is None else l_diff_sum + l_i
+        ce_sum = ce_sum + s_ce
+        n_masked = n_masked + s_masked
+        n_region += s_region
 
     l_diff = l_diff_sum / b
     loss = kappa * l_diff + (1 - kappa) * l_ar
-    metrics.update({"loss_ar": l_ar.item(), "loss_diff": l_diff.item(), "loss": loss.item()})
+    metrics.update({
+        "loss_ar": l_ar.item(),
+        "loss_diff": l_diff.item(),
+        "loss": loss.item(),
+        # unweighted masked-token CE (the `diff` loss is this times a time weight)
+        "diff_ce": float(ce_sum) / max(float(n_masked), 1.0),
+        "mask_frac": float(n_masked) / max(n_region, 1.0),
+    })
     return loss, metrics
 
 
@@ -716,6 +778,11 @@ class TokenizedLoader:
             doc_range = range(n_docs - n_val, n_docs)
         else:
             doc_range = range(0, n_docs - n_val)
+        # Real (unpadded) tokens in this split, used to report data passes.
+        self.num_train_tokens = (
+            int(offsets[doc_range.stop].item() - offsets[doc_range.start].item())
+            if len(doc_range) else 0
+        )
         for i in doc_range:
             if i % self.world_size != self.rank:
                 continue
@@ -1086,6 +1153,53 @@ def setup_colab_dataset_cache(cfg):
     print(f"[DATA] Persistent cache: {cache_dir}", flush=True)
 
 
+def fmt_time(seconds):
+    seconds = int(max(0, seconds))
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{secs:02d}s"
+
+
+def collect_val_batches(val_loader, min_tokens):
+    """Materialise a fixed validation set once, so every evaluation sees the
+    same batches and results are comparable across steps."""
+    batches, total = [], 0
+    for item in val_loader:
+        batch = item[0] if isinstance(item, tuple) else item
+        batches.append(batch.detach().clone())
+        total += batch[:, 1:].numel()
+        if total >= min_tokens:
+            break
+    return batches
+
+
+def format_validation(res):
+    line = (
+        f"loss={res['loss']:.3f} ppl={math.exp(min(res['loss'], 50)):.2f} "
+        f"bits/tok={res['bits_per_token']:.3f}"
+    )
+    if "loss_nopad" in res:
+        line += (
+            f" | no-pad loss={res['loss_nopad']:.3f} "
+            f"bits/tok={res['bits_per_token_nopad']:.3f} pad={res['pad_frac']:.1%}"
+        )
+    return line + f" | tokens={res['tokens']:,}"
+
+
+def peak_training_flops(device):
+    """(peak FLOP/s, precision label) for the precision this script really uses:
+    bf16 autocast on sm80+ GPUs, fp32 elsewhere."""
+    if device.type != "cuda":
+        return float("inf"), "fp32 (cpu)"
+    if torch.cuda.get_device_capability(device)[0] >= 8:
+        return peak_bf16_flops(device), "bf16 autocast"
+    name = torch.cuda.get_device_name(device).lower()
+    for needle, flops in (("t4", 8.1e12), ("v100", 15.7e12), ("p100", 9.3e12)):
+        if needle in name:
+            return flops, "fp32 (no native bf16 on this GPU)"
+    return float("inf"), "fp32 (no native bf16 on this GPU)"
+
+
 def peak_bf16_flops(device):
     if device.type != "cuda":
         return float("inf")
@@ -1284,6 +1398,15 @@ def main():
     parser.add_argument("--core-every", type=int, default=-1)
     parser.add_argument("--core-max-per-task", type=int, default=-1)
     parser.add_argument("--dataset-cache-dir", default="")
+    parser.add_argument("--eval-every", type=int, default=200,
+                        help="Validate every N optimizer steps (-1 to disable)")
+    parser.add_argument("--val-tokens", type=int, default=100000,
+                        help="Size of the fixed validation set (periodic and final eval)")
+    parser.add_argument("--sample-every", type=int, default=400,
+                        help="Print a text sample every N optimizer steps (-1 to disable)")
+    parser.add_argument("--sample-prompt",
+                        default="Once upon a time, there was a little girl named Lily.")
+    parser.add_argument("--sample-tokens", type=int, default=80)
     parser.add_argument(
         "--prepare-token-cache",
         action="store_true",
@@ -1315,6 +1438,11 @@ def main():
         core_every=args.core_every,
         core_max_per_task=args.core_max_per_task,
         dataset_cache_dir=args.dataset_cache_dir,
+        eval_every=args.eval_every,
+        val_tokens=args.val_tokens,
+        sample_every=args.sample_every,
+        sample_prompt=args.sample_prompt,
+        sample_tokens=args.sample_tokens,
     )
     cfg, device = auto_hardware(cfg)
     if cfg.smoke_test:
@@ -1323,6 +1451,8 @@ def main():
         cfg.warmup_steps = 1
         cfg.log_every = 1
         cfg.grad_accum_steps = min(cfg.grad_accum_steps, 2)
+        cfg.eval_every = -1
+        cfg.sample_every = -1
     setup_colab_dataset_cache(cfg)
 
     if args.prepare_token_cache:
@@ -1383,6 +1513,7 @@ def main():
         tokenizer, nanochat_repo = get_tokenizer(cfg)
     vocab_size = tokenizer_vocab_size(tokenizer)
     mask_id = vocab_size
+    pad_id = tokenizer.get_bos_token_id()  # the loader pads rows with BOS
     if hasattr(torch, "device") and hasattr(torch.nn.Module, "to_empty"):
         try:
             with torch.device("meta"):
@@ -1472,7 +1603,10 @@ def main():
                         [state.cpu() for state in rng["cuda"]]
                     )
             if ddp_rank == 0:
-                print(f"[RESUME] Loaded step {global_step} from {resume_path}")
+                print(
+                    f"[RESUME] Loaded optimizer step {global_step // cfg.grad_accum_steps} "
+                    f"(micro-step {global_step}) from {resume_path}"
+                )
         else:
             print(f"[RESUME] No checkpoint at {resume_path}; using random init")
 
@@ -1492,12 +1626,21 @@ def main():
         dataset_cache_dir=cfg.dataset_cache_dir,
         split="val",
     )
-    if args.eval_only:
-        bpb = evaluate_bpb(
-            model, iter(val_loader), causal_mask, device, cfg.eval_tokens
+    val_cache = {}
+
+    def validation_report(model_to_eval):
+        if "batches" not in val_cache:
+            val_cache["batches"] = collect_val_batches(val_loader, cfg.val_tokens)
+        return evaluate_bpb_detailed(
+            model_to_eval, val_cache["batches"], device, cfg.val_tokens, pad_id
         )
+
+    if args.eval_only:
+        res = validation_report(model)
+        bpb = res["bits_per_token"]
         if ddp_rank == 0:
-            print(f"[EVAL] BPB={bpb:.4f}")
+            print(f"[EVAL] BPB={bpb:.4f}  (bits per token, not per byte)")
+            print(f"[EVAL] {format_validation(res)}")
             run_nanochat_core(
                 model,
                 tokenizer,
@@ -1523,10 +1666,51 @@ def main():
     optimizer.zero_grad(set_to_none=True)
     start_time = time.time()
 
+    use_autocast = (
+        device.type == "cuda" and torch.cuda.get_device_capability()[0] >= 8
+    )
+    peak_flops, precision_label = peak_training_flops(device)
+    param_count = sum(p.numel() for p in model.parameters())
+    tokens_per_step = cfg.batch_size * cfg.seq_len * cfg.grad_accum_steps * world_size
+    start_opt_step = global_step // cfg.grad_accum_steps
+    warmdown_start = int(cfg.num_steps * (1.0 - cfg.warmdown_ratio))
+    if ddp_rank == 0:
+        kappa_start = 0.1 + 0.5 * global_step / max(total_steps, 1)
+        launch_tokens = max(0, cfg.num_steps - start_opt_step) * tokens_per_step
+        print(
+            f"[CONFIG] steps {start_opt_step}->{cfg.num_steps} | "
+            f"batch {cfg.batch_size}x{cfg.seq_len} x accum {cfg.grad_accum_steps} "
+            f"x {world_size} gpu = {tokens_per_step:,} tok/step | "
+            f"this launch: {launch_tokens / 1e6:.1f}M tokens"
+        )
+        print(
+            f"[CONFIG] lr peak={cfg.lr:.1e} warmup={cfg.warmup_steps} "
+            f"warmdown {warmdown_start}->{cfg.num_steps} "
+            f"(cosine to {cfg.final_lr_frac:.0%}) | kappa {kappa_start:.2f}->0.60"
+        )
+        print(
+            f"[CONFIG] precision={precision_label} compile={cfg.compile_model} | "
+            f"val every {cfg.eval_every} ({cfg.val_tokens:,} tok) "
+            f"sample every {cfg.sample_every} save every {cfg.save_every} "
+            f"log every {cfg.log_every}"
+        )
+
     model.train()
     batch_iterator = None if cfg.smoke_test else iter(loader)
-    opt_step = global_step // cfg.grad_accum_steps
+    opt_step = start_opt_step
     last_log_global_step = global_step
+    interval = {}                 # running sums of per-micro-batch metrics
+    interval_micro = 0
+    gnorm_sum, gnorm_count, clip_count = 0.0, 0, 0
+    real_tokens = 0.0             # non-pad tokens consumed by this rank, this launch
+    paused_total = 0.0            # seconds spent in eval/sample/save (not training)
+    paused_at_last_log = 0.0
+    launch_start = time.time()
+    data_info_printed = False
+    lr_now = cfg.lr * lr_schedule(
+        opt_step, cfg.warmup_steps, cfg.warmdown_ratio,
+        cfg.final_lr_frac, max(1, cfg.num_steps), 1.0,
+    )
     while opt_step < cfg.num_steps:
         if cfg.smoke_test:
             batch_with_inputs = torch.randint(
@@ -1541,6 +1725,20 @@ def main():
             except StopIteration:
                 batch_iterator = iter(loader)
                 continue
+            if not data_info_printed:
+                data_info_printed = True
+                data_tokens = getattr(loader, "num_train_tokens", 0)
+                if ddp_rank == 0 and data_tokens:
+                    planned = max(0, cfg.num_steps - start_opt_step) * tokens_per_step
+                    print(
+                        f"[CONFIG] data: {data_tokens / 1e6:.1f}M train tokens; this launch "
+                        f"plans ~{planned / data_tokens:.2f} passes (padding included)"
+                    )
+                    if start_opt_step > 0:
+                        print(
+                            "[CONFIG] note: this data loader does not restore its position, "
+                            "so a resumed launch re-reads the data from the first story"
+                        )
 
         batch = batch_with_inputs[:, :-1]
         if batch.size(0) != cfg.batch_size:
@@ -1551,13 +1749,17 @@ def main():
         with torch.amp.autocast(
             device_type=device.type,
             dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
-            enabled=(device.type == "cuda" and torch.cuda.get_device_capability()[0] >= 8),
+            enabled=use_autocast,
         ):
-            loss, metrics = joint_loss(model, batch, kappa, causal_mask)
+            loss, metrics = joint_loss(model, batch, kappa, causal_mask, pad_id)
             loss = loss / cfg.grad_accum_steps
 
         loss.backward()
         global_step += 1
+        for key, value in metrics.items():
+            interval[key] = interval.get(key, 0.0) + value
+        interval_micro += 1
+        real_tokens += batch.numel() * (1.0 - metrics.get("pad_frac", 0.0))
 
         if global_step % cfg.grad_accum_steps != 0:
             continue
@@ -1571,6 +1773,10 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             opt_step = global_step // cfg.grad_accum_steps
             continue
+        grad_norm_value = float(grad_norm)
+        gnorm_sum += grad_norm_value
+        gnorm_count += 1
+        clip_count += int(grad_norm_value > 1.0)
         lr_mult = lr_schedule(
             global_step // cfg.grad_accum_steps,
             cfg.warmup_steps,
@@ -1579,6 +1785,7 @@ def main():
             max(1, cfg.num_steps),
             1.0,
         )
+        lr_now = cfg.lr * lr_mult
         # FIX: scale each group's own base LR instead of overwriting all
         # groups with one value (which erased the per-group multipliers).
         for group in optimizer.param_groups:
@@ -1589,25 +1796,85 @@ def main():
 
         opt_step = global_step // cfg.grad_accum_steps
         if opt_step % cfg.log_every == 0:
-            elapsed = time.time() - start_time
+            now = time.time()
+            elapsed = max(now - start_time - (paused_total - paused_at_last_log), 1e-6)
             processed_micro_steps = global_step - last_log_global_step
-            throughput = (
-                cfg.batch_size * cfg.seq_len * processed_micro_steps / max(elapsed, 1e-6)
-            )
+            throughput = cfg.batch_size * cfg.seq_len * processed_micro_steps / elapsed
             if ddp_rank == 0:
-                param_count = sum(p.numel() for p in model.parameters())
+                n = max(interval_micro, 1)
+                avg = {k: v / n for k, v in interval.items()}
                 flops_per_second = 12 * param_count * throughput  # AR + diffusion passes
-                peak = peak_bf16_flops(device)
-                mfu = 0.0 if peak == float("inf") else 100 * flops_per_second / peak
-                print(
-                    f"[step={opt_step}] "
-                    f"loss={metrics['loss']:.3f} ar={metrics['loss_ar']:.3f} "
-                    f"diff={metrics['loss_diff']:.3f} acc={metrics['ar_acc']:.2%} "
-                    f"tok/s={throughput:.0f}"
-                    + (f" mfu={mfu:.2f}% " if peak != float("inf") else "")
+                mfu_text = (
+                    f" mfu={100 * flops_per_second / peak_flops:.1f}%"
+                    if peak_flops != float("inf") else ""
                 )
+                data_tokens = getattr(loader, "num_train_tokens", 0)
+                data_text = (
+                    f" data={real_tokens * world_size / data_tokens:.2f}ep"
+                    if data_tokens else ""
+                )
+                train_time = now - launch_start - paused_total
+                steps_done = max(opt_step - start_opt_step, 1)
+                eta = (cfg.num_steps - opt_step) * train_time / steps_done
+                line1 = (
+                    f"[step={opt_step}/{cfg.num_steps}] "
+                    f"loss={avg['loss']:.3f} ar={avg['loss_ar']:.3f} "
+                    f"diff={avg['loss_diff']:.3f} acc={avg['ar_acc']:.2%}"
+                )
+                if "ar_np" in avg:
+                    line1 += (
+                        f" | ar_np={avg['ar_np']:.3f} acc_np={avg['acc_np']:.2%} "
+                        f"pad={avg['pad_frac']:.1%}"
+                    )
+                line1 += f" | diff_ce={avg['diff_ce']:.3f} mask={avg['mask_frac']:.1%}"
+                line2 = (
+                    f"{'':>10}lr={lr_now:.2e} kappa={kappa:.3f} "
+                    f"gnorm={gnorm_sum / max(gnorm_count, 1):.3f} "
+                    f"clip={100 * clip_count / max(gnorm_count, 1):.0f}% | "
+                    f"tok/s={throughput:.0f}{mfu_text} | "
+                    f"tokens={opt_step * tokens_per_step / 1e6:.1f}M{data_text} | "
+                    f"time={fmt_time(train_time)} eta={fmt_time(eta)}"
+                )
+                print(line1)
+                print(line2)
+            interval = {}
+            interval_micro = 0
+            gnorm_sum, gnorm_count, clip_count = 0.0, 0, 0
             start_time = time.time()
+            paused_at_last_log = paused_total
             last_log_global_step = global_step
+
+        if (
+            ddp_rank == 0
+            and not cfg.smoke_test
+            and cfg.eval_every > 0
+            and opt_step % cfg.eval_every == 0
+        ):
+            t0 = time.time()
+            res = validation_report(unwrap_model(model))
+            model.train()
+            print(f"[VAL step={opt_step}] {format_validation(res)}")
+            paused_total += time.time() - t0
+
+        if (
+            ddp_rank == 0
+            and not cfg.smoke_test
+            and cfg.sample_every > 0
+            and opt_step % cfg.sample_every == 0
+        ):
+            t0 = time.time()
+            # Fork the RNG so sampling never perturbs the training random stream.
+            fork_devices = [torch.cuda.current_device()] if device.type == "cuda" else []
+            with torch.random.fork_rng(devices=fork_devices):
+                text = greedy_generate(
+                    unwrap_model(model), tokenizer, cfg.sample_prompt,
+                    cfg.sample_tokens, device,
+                    temperature=args.temperature, top_p=args.top_p,
+                    max_context=cfg.seq_len,
+                )
+            model.train()
+            print(f"[SAMPLE step={opt_step}] " + text.replace("\n", " / "))
+            paused_total += time.time() - t0
 
         if (
             ddp_rank == 0
@@ -1626,6 +1893,7 @@ def main():
             model.train()
 
         if ddp_rank == 0 and opt_step and opt_step % cfg.save_every == 0:
+            save_t0 = time.time()
             path = os.path.join(cfg.save_dir, f"hbd_step_{opt_step}.pt")
             checkpoint = {
                 "step": opt_step,
@@ -1646,6 +1914,7 @@ def main():
                 os.path.join(cfg.save_dir, "hbd_optimized_latest.pt"),
             )
             print(f"[SAVE] {path}")
+            paused_total += time.time() - save_t0
 
     if ddp_rank == 0:
         final_path = os.path.join(cfg.save_dir, "hbd_optimized_latest.pt")
@@ -1671,14 +1940,14 @@ def main():
                 )
                 for _ in range(4)
             ]
-            bpb = evaluate_bpb(
-                model, smoke_eval, causal_mask, device, cfg.eval_tokens
+            res = evaluate_bpb_detailed(
+                model, smoke_eval, device, cfg.eval_tokens
             )
         else:
-            bpb = evaluate_bpb(
-                model, iter(val_loader), causal_mask, device, cfg.eval_tokens
-            )
-        print(f"[METRIC] BPB={bpb:.4f}")
+            res = validation_report(model)
+        bpb = res["bits_per_token"]
+        print(f"[METRIC] BPB={bpb:.4f}  (bits per token, not per byte)")
+        print(f"[METRIC] {format_validation(res)}")
         print(f"[DONE] Saved {final_path}")
 
 
